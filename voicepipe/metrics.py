@@ -1,11 +1,14 @@
 """Per-stage latency timing, cost model, and JSONL metrics log.
 
-Cost model (provider pricing confirmed 2026-07-17):
+Cost model (provider pricing confirmed 2026-07-17, FishAudio 2026-07-31):
   xAI        STT $0.10/hour of audio; TTS $15.00 per 1M characters
   ElevenLabs STT (Scribe) $0.22/hour; TTS billed in credits —
              0.5 credits/char on flash/turbo models, 1 credit/char otherwise,
              ~$0.10 per 1k credits on API billing (subscription tiers instead
              draw credits from the plan's monthly allowance, e.g. free = 10k)
+  FishAudio  STT (transcribe-1) $0.36/hour; TTS $15.00 per 1M UTF-8 bytes
+             (approximated here as per-character, like the other providers'
+             ASCII-text figures), free on the s2.1-pro-free model
 """
 from __future__ import annotations
 
@@ -22,6 +25,10 @@ ELEVENLABS_STT_USD_PER_HOUR = 0.22
 ELEVENLABS_USD_PER_1K_CREDITS = 0.10
 # Flash/Turbo models are half-price per character
 ELEVENLABS_DISCOUNTED_MODEL_KEYWORDS = ("flash", "turbo")
+FISHAUDIO_STT_USD_PER_HOUR = 0.36
+FISHAUDIO_TTS_USD_PER_MILLION_CHARS = 15.00
+# The s2.1-pro-free model is free
+FISHAUDIO_FREE_MODEL_KEYWORD = "free"
 
 
 @dataclass
@@ -51,16 +58,17 @@ class TurnMetrics:
 
     @property
     def stt_cost_usd(self) -> float:
-        rate = (
-            ELEVENLABS_STT_USD_PER_HOUR
-            if self.stt_provider == "elevenlabs"
-            else XAI_STT_USD_PER_HOUR
-        )
+        if self.stt_provider == "elevenlabs":
+            rate = ELEVENLABS_STT_USD_PER_HOUR
+        elif self.stt_provider == "fishaudio":
+            rate = FISHAUDIO_STT_USD_PER_HOUR
+        else:
+            rate = XAI_STT_USD_PER_HOUR
         return (self.stt_audio_seconds / 3600.0) * rate
 
     @property
     def tts_credits(self) -> float:
-        """ElevenLabs credits consumed by the reply (0 for xAI)."""
+        """ElevenLabs credits consumed by the reply (0 for xAI/FishAudio)."""
         if self.tts_provider != "elevenlabs":
             return 0.0
         per_char = 0.5 if any(k in self.tts_model for k in ELEVENLABS_DISCOUNTED_MODEL_KEYWORDS) else 1.0
@@ -71,6 +79,10 @@ class TurnMetrics:
         if self.tts_provider == "elevenlabs":
             # API billing equivalent; subscription tiers draw from the monthly allowance
             return (self.tts_credits / 1000.0) * ELEVENLABS_USD_PER_1K_CREDITS
+        if self.tts_provider == "fishaudio":
+            if FISHAUDIO_FREE_MODEL_KEYWORD in self.tts_model:
+                return 0.0
+            return (self.reply_chars / 1_000_000.0) * FISHAUDIO_TTS_USD_PER_MILLION_CHARS
         return (self.reply_chars / 1_000_000.0) * XAI_TTS_USD_PER_MILLION_CHARS
 
     @property

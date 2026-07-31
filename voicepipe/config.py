@@ -38,6 +38,13 @@ class Config:
     # PCM rate requested from the ElevenLabs API (free tier caps at 24000;
     # 44100 needs Pro). Audio is resampled to the requested rate automatically.
     elevenlabs_output_rate: int = 24000
+    # FishAudio (used when a provider above is "fishaudio")
+    fishaudio_api_key: str = ""
+    fishaudio_voice_id: str = ""  # reference_id of a custom/cloned voice
+    fishaudio_tts_model: str = "s1"
+    # PCM rate requested from the FishAudio API. Audio is resampled to the
+    # requested rate automatically.
+    fishaudio_output_rate: int = 44100
     tts_sample_rate: int = 24000
     wyoming_host: str = "127.0.0.1"
     wyoming_port: int = 10300
@@ -61,6 +68,7 @@ class Config:
     log_level: str = "INFO"
     xai_base_url: str = "https://api.x.ai"
     elevenlabs_base_url: str = "https://api.elevenlabs.io"
+    fishaudio_base_url: str = "https://api.fish.audio"
     extra: dict = field(default_factory=dict)
 
 
@@ -70,8 +78,8 @@ def load_config(require_xai_key: bool = True) -> Config:
     stt_provider = os.environ.get("STT_PROVIDER", "xai").strip().lower()
     tts_provider = os.environ.get("TTS_PROVIDER", "xai").strip().lower()
     for var, value in (("STT_PROVIDER", stt_provider), ("TTS_PROVIDER", tts_provider)):
-        if value not in ("xai", "elevenlabs"):
-            raise SystemExit(f"{var}={value!r} invalid; use 'xai' or 'elevenlabs'")
+        if value not in ("xai", "elevenlabs", "fishaudio"):
+            raise SystemExit(f"{var}={value!r} invalid; use 'xai', 'elevenlabs', or 'fishaudio'")
 
     xai_api_key = os.environ.get("XAI_API_KEY", "").strip()
     if require_xai_key and "xai" in (stt_provider, tts_provider) and not xai_api_key:
@@ -95,6 +103,25 @@ def load_config(require_xai_key: bool = True) -> Config:
     if elevenlabs_output_rate not in VALID_SAMPLE_RATES:
         raise SystemExit(
             f"ELEVENLABS_OUTPUT_RATE={elevenlabs_output_rate} invalid; "
+            f"must be one of {sorted(VALID_SAMPLE_RATES)}"
+        )
+
+    fishaudio_api_key = os.environ.get("FISHAUDIO_API_KEY", "").strip()
+    fishaudio_voice_id = os.environ.get("FISHAUDIO_VOICE_ID", "").strip()
+    if require_xai_key and "fishaudio" in (stt_provider, tts_provider) and not fishaudio_api_key:
+        raise SystemExit(
+            "FISHAUDIO_API_KEY is not set but a 'fishaudio' provider is selected."
+        )
+    if require_xai_key and tts_provider == "fishaudio" and not fishaudio_voice_id:
+        raise SystemExit(
+            "FISHAUDIO_VOICE_ID is not set (TTS_PROVIDER=fishaudio). "
+            "Run `python scripts/fishaudio_voices.py` to list your voices."
+        )
+
+    fishaudio_output_rate = int(os.environ.get("FISHAUDIO_OUTPUT_RATE", "44100"))
+    if fishaudio_output_rate not in VALID_SAMPLE_RATES:
+        raise SystemExit(
+            f"FISHAUDIO_OUTPUT_RATE={fishaudio_output_rate} invalid; "
             f"must be one of {sorted(VALID_SAMPLE_RATES)}"
         )
 
@@ -128,6 +155,10 @@ def load_config(require_xai_key: bool = True) -> Config:
         elevenlabs_tts_model=os.environ.get("ELEVENLABS_TTS_MODEL", Config.elevenlabs_tts_model),
         elevenlabs_stt_model=os.environ.get("ELEVENLABS_STT_MODEL", Config.elevenlabs_stt_model),
         elevenlabs_output_rate=elevenlabs_output_rate,
+        fishaudio_api_key=fishaudio_api_key,
+        fishaudio_voice_id=fishaudio_voice_id,
+        fishaudio_tts_model=os.environ.get("FISHAUDIO_TTS_MODEL", Config.fishaudio_tts_model),
+        fishaudio_output_rate=fishaudio_output_rate,
         tts_sample_rate=tts_sample_rate,
         wyoming_host=os.environ.get("WYOMING_HOST", Config.wyoming_host),
         wyoming_port=int(os.environ.get("WYOMING_PORT", str(Config.wyoming_port))),

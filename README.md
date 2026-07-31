@@ -3,7 +3,7 @@
 [![ClawHub](https://img.shields.io/badge/%F0%9F%A6%9E_ClawHub-esp32--voice--assistant-E5533D)](https://clawhub.ai/darrenjrobinson/skills/esp32-voice-assistant)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-A hardware voice assistant with **no Home Assistant in the voice path**: an ESP32-S3-BOX-3 running stock ESPHome firmware talks directly to a Python bridge that uses **xAI Grok Voice** or **ElevenLabs** for speech-to-text and text-to-speech (independently switchable — mix and match), and **OpenClaw** as the agent brain.
+A hardware voice assistant with **no Home Assistant in the voice path**: an ESP32-S3-BOX-3 running stock ESPHome firmware talks directly to a Python bridge that uses **xAI Grok Voice**, **ElevenLabs**, or **FishAudio** for speech-to-text and text-to-speech (independently switchable — mix and match), and **OpenClaw** as the agent brain.
 
 ```
 "Yo Marvin"  (wake word, on-device)
@@ -13,10 +13,10 @@ ESP32-S3-BOX-3 ──── ESPHome native API (TCP 6053) ────┐
      │ fetches reply audio (HTTP :10400, FLAC)         ▼
      └───────────────────────────────────── esphome-bridge (Docker)
                                                  │  1. VAD end-of-speech
-                                                 │  2. STT   (xAI or ElevenLabs)
+                                                 │  2. STT   (xAI, ElevenLabs, or FishAudio)
                                                  │  3. spoken ack ("give me a moment")
                                                  │  4. OpenClaw  (/v1/chat/completions)
-                                                 │  5. TTS   (xAI or ElevenLabs, streamed)
+                                                 │  5. TTS   (xAI, ElevenLabs, or FishAudio, streamed)
                                                  └─ sentence-chunked playback
 ```
 
@@ -26,7 +26,7 @@ ESP32-S3-BOX-3 ──── ESPHome native API (TCP 6053) ────┐
 
 ## Features
 
-- **Switchable STT/TTS providers** — `STT_PROVIDER` and `TTS_PROVIDER` select xAI or ElevenLabs independently, so you can run everything on one provider or split them (e.g. cheap xAI STT + an ElevenLabs custom voice for TTS).
+- **Switchable STT/TTS providers** — `STT_PROVIDER` and `TTS_PROVIDER` select xAI, ElevenLabs, or FishAudio independently, so you can run everything on one provider or split them (e.g. cheap xAI STT + a FishAudio custom voice for TTS).
 - **Direct ESP32 ↔ agent pipeline** — no Home Assistant dependency; HA can coexist for the device's non-voice entities.
 - **Sentence-chunked playback** — the first sentence speaks while the rest is still synthesizing; chunk N+1 synthesizes during chunk N's playback.
 - **Spoken acknowledgment** — a cached phrase ("Fine, give me a moment.") plays right after transcription, so long agent turns (tool calls can take 60 s+) never feel dead.
@@ -34,14 +34,14 @@ ESP32-S3-BOX-3 ──── ESPHome native API (TCP 6053) ────┐
 - **Loudness handling** — peak normalization of quiet TTS PCM plus per-reply device volume.
 - **Self-healing playback** — wedged announcements are detected and cleared remotely; duration-sized timeouts mean a bad turn can't hang the assistant.
 - **Auto-configuration** — the bridge reads the device's supported audio format (e.g. FLAC/48 kHz/mono on the BOX-3) from the media player entity at connect.
-- **Custom voices** — 26 xAI built-in voices plus xAI voice cloning (`scripts/custom_voice.py`) where enabled, or any voice in your ElevenLabs account including cloned ones (`scripts/elevenlabs_voices.py` lists the IDs).
+- **Custom voices** — 26 xAI built-in voices plus xAI voice cloning (`scripts/custom_voice.py`) where enabled, any voice in your ElevenLabs account including cloned ones (`scripts/elevenlabs_voices.py` lists the IDs), or a custom/cloned FishAudio voice (`scripts/fishaudio_voices.py` lists the reference IDs).
 
 ## What you need
 
 | Component | Notes |
 |---|---|
 | **ESP32-S3-BOX-3** | Running an ESPHome voice-assistant firmware with on-device wake word (e.g. the stock [wake-word-voice-assistants](https://github.com/esphome/wake-word-voice-assistants) config or a derivative). Other ESPHome voice devices should work — the bridge adapts to the advertised media format. |
-| **xAI API key** *and/or* **ElevenLabs API key** | One key per provider you select. xAI ([console.x.ai](https://console.x.ai), 2026-07: TTS $15/1M chars, STT $0.10/hr — ~$0.003–0.006/query). ElevenLabs ([elevenlabs.io](https://elevenlabs.io)) — the free tier works (~10 min of Flash TTS/month, attribution required); custom/cloned voices use your account's voice IDs. |
+| **xAI, ElevenLabs, and/or FishAudio API key** | One key per provider you select. xAI ([console.x.ai](https://console.x.ai), 2026-07: TTS $15/1M chars, STT $0.10/hr — ~$0.003–0.006/query). ElevenLabs ([elevenlabs.io](https://elevenlabs.io)) — the free tier works (~10 min of Flash TTS/month, attribution required); custom/cloned voices use your account's voice IDs. FishAudio ([fish.audio](https://fish.audio), 2026-07: TTS $15/1M UTF-8 bytes, STT $0.36/hr) — custom/cloned voices use the voice's `reference_id`. |
 | **OpenClaw** | With the OpenAI-compatible `/v1/chat/completions` endpoint enabled, reachable from the bridge. Any OpenAI-compatible chat endpoint should also work. |
 | **Docker host on the LAN** | The device must be able to reach the bridge's HTTP port (default 10400) to fetch reply audio. |
 
@@ -64,10 +64,12 @@ Required `.env` values:
 
 | Variable | Example | Purpose |
 |---|---|---|
-| `STT_PROVIDER` / `TTS_PROVIDER` | `xai` | `xai` or `elevenlabs`, independently — any mix works |
+| `STT_PROVIDER` / `TTS_PROVIDER` | `xai` | `xai`, `elevenlabs`, or `fishaudio`, independently — any mix works |
 | `XAI_API_KEY` | `xai-…` | Required when either provider is `xai` |
 | `ELEVENLABS_API_KEY` | `sk_…` | Required when either provider is `elevenlabs` |
 | `ELEVENLABS_VOICE_ID` | `21m00T…` | Required when `TTS_PROVIDER=elevenlabs` — list yours with `python scripts/elevenlabs_voices.py` |
+| `FISHAUDIO_API_KEY` | `…` | Required when either provider is `fishaudio` |
+| `FISHAUDIO_VOICE_ID` | `51caaafea0…` | Required when `TTS_PROVIDER=fishaudio` — the voice's `reference_id`; list yours with `python scripts/fishaudio_voices.py` |
 | `OPENCLAW_URL` | `http://host.docker.internal:18789` | Chat completions endpoint (compose default reaches an OpenClaw on the Docker host) |
 | `OPENCLAW_API_KEY` | `…` | Bearer token if the endpoint requires auth |
 | `ESP32_HOST` | `192.168.4.123` | Device IP or `.local` name |
@@ -90,6 +92,8 @@ Say the wake word. Done.
 | `ELEVENLABS_TTS_MODEL` | `eleven_flash_v2_5` | Lowest-latency, half-price model — right for a voice assistant. `eleven_turbo_v2_5` or `eleven_multilingual_v2` trade latency/cost for quality |
 | `ELEVENLABS_STT_MODEL` | `scribe_v1` | ElevenLabs transcription model |
 | `ELEVENLABS_OUTPUT_RATE` | `24000` | PCM rate requested from the API (free tier caps at 24000; 44100 needs Pro). Resampled locally to the device's rate — no quality knob to worry about |
+| `FISHAUDIO_TTS_MODEL` | `s1` | FishAudio TTS model (`s1`, `s2-pro`, `s2.1-pro`, or the free `s2.1-pro-free`) |
+| `FISHAUDIO_OUTPUT_RATE` | `44100` | PCM rate requested from the API. Resampled locally to the device's rate |
 | `BRIDGE_VOLUME` | `1.0` | Device volume set before each reply (`0` = leave alone) |
 | `BRIDGE_ACK_PHRASE` | `On it.` | Spoken while the agent thinks; empty disables. Synthesized once, cached |
 | `BRIDGE_CHUNKED` | `true` | Sentence-chunked playback |
@@ -101,10 +105,11 @@ Say the wake word. Done.
 
 ### Provider notes
 
-- **Any combination works.** `STT_PROVIDER=xai` + `TTS_PROVIDER=elevenlabs` is the cost-conscious way to get an ElevenLabs custom voice: xAI transcription is billed per hour of audio while every ElevenLabs character costs credits.
+- **Any combination works.** `STT_PROVIDER=xai` + `TTS_PROVIDER=elevenlabs` (or `fishaudio`) is the cost-conscious way to get a custom voice: xAI transcription is billed per hour of audio while every ElevenLabs character costs credits and every FishAudio character costs a per-byte rate.
 - **ElevenLabs free tier**: roughly 10 minutes of Flash TTS per month, max 2 concurrent requests (the bridge never exceeds this), and [attribution is required](https://elevenlabs.io/pricing) when you publish anything made with it.
 - **ElevenLabs audio path**: the API serves PCM at `ELEVENLABS_OUTPUT_RATE` (24 kHz on free tier); the bridge resamples to the device's advertised rate (48 kHz FLAC on the BOX-3) transparently, so no firmware or format concerns apply.
-- The spoken language for both providers comes from `XAI_TTS_LANGUAGE` (default `en`).
+- **FishAudio audio path**: the API serves PCM at `FISHAUDIO_OUTPUT_RATE` (44.1 kHz by default); resampled the same way as ElevenLabs. `FISHAUDIO_VOICE_ID` is the `reference_id` shown in a Fish Audio voice's share link (`fish.audio/app/text-to-speech/?modelId=<reference_id>`).
+- The spoken language for all three providers comes from `XAI_TTS_LANGUAGE` (default `en`).
 
 ### Applying `.env` changes to a running deployment
 
@@ -144,10 +149,10 @@ Also: xAI's `/v1/tts` returns **raw audio** by default (base64-JSON only with `w
 
 Per-turn metrics (with providers, USD, and ElevenLabs credits) are appended to `out/metrics.jsonl` on every turn. Rates the cost model uses (confirmed 2026-07):
 
-| Stage | xAI | ElevenLabs |
-|---|---|---|
-| STT | $0.10 / hour of audio | $0.22 / hour (Scribe) |
-| TTS | $15 / 1M chars ($0.015 / 1k) | 0.5 credits/char on Flash & Turbo, 1 credit/char on other models. API billing ≈ $0.10 / 1k credits (Flash ≈ $0.05 / 1k chars); subscription tiers draw from the plan's monthly credit allowance instead |
+| Stage | xAI | ElevenLabs | FishAudio |
+|---|---|---|---|
+| STT | $0.10 / hour of audio | $0.22 / hour (Scribe) | $0.36 / hour (transcribe-1) |
+| TTS | $15 / 1M chars ($0.015 / 1k) | 0.5 credits/char on Flash & Turbo, 1 credit/char on other models. API billing ≈ $0.10 / 1k credits (Flash ≈ $0.05 / 1k chars); subscription tiers draw from the plan's monthly credit allowance instead | $15 / 1M UTF-8 bytes ($0.015 / 1k, ≈1 byte/char for ASCII text); free on the `s2.1-pro-free` model |
 
 A typical turn (a ~4 s question, ~300-char spoken reply):
 
@@ -156,11 +161,13 @@ A typical turn (a ~4 s question, ~300-char spoken reply):
 | xAI + xAI | ~$0.0001 | ~$0.0045 | **~$0.005** |
 | xAI STT + ElevenLabs Flash TTS | ~$0.0001 | 150 credits (≈$0.015) | **~$0.015** |
 | ElevenLabs both | ~$0.0002 | 150 credits (≈$0.015) | **~$0.015** |
+| xAI STT + FishAudio TTS | ~$0.0001 | ~$0.0045 | **~$0.005** |
+| FishAudio both | ~$0.0004 | ~$0.0045 | **~$0.005** |
 
 Practical notes:
 
 - **The ElevenLabs free tier's 10k credits/month ≈ 65–70 such turns** on Flash (about 10 minutes of speech). The `tts_credits` field in `metrics.jsonl` lets you track burn.
-- STT is cheap on either provider — the split combo (xAI STT + ElevenLabs TTS) saves ~$0.0001/turn over all-ElevenLabs, so choose STT by accuracy/latency preference rather than cost; TTS is where the money goes.
+- STT is cheap on any provider — the split combo (xAI STT + ElevenLabs/FishAudio TTS) saves a fraction of a cent per turn over using the same provider for both, so choose STT by accuracy/latency preference rather than cost; TTS is where the money goes (except on FishAudio's free `s2.1-pro-free` model, which has none).
 - The ack phrase is synthesized once per container start (~23 chars), then cached.
 - Agent (OpenClaw) costs are whatever your agent burns — not counted here.
 
@@ -170,12 +177,13 @@ For a typical turn: ~1 s STT + **agent time** + ~2–4 s to first audio. Agent t
 
 ## Also in this repo
 
-- **`server/tts_server.py`** — a Wyoming-protocol TTS server (port 10200, started by the default compose profile) that registers in Home Assistant exactly like Piper, with the same streaming/normalization stack and the same provider selection. Useful as an HA-integrated fallback or if you only want this TTS inside HA: add the *Wyoming Protocol* integration pointing at the host, then select `grok-voice` (or `elevenlabs-tts`) as the pipeline TTS.
+- **`server/tts_server.py`** — a Wyoming-protocol TTS server (port 10200, started by the default compose profile) that registers in Home Assistant exactly like Piper, with the same streaming/normalization stack and the same provider selection. Useful as an HA-integrated fallback or if you only want this TTS inside HA: add the *Wyoming Protocol* integration pointing at the host, then select `grok-voice` (or `elevenlabs-tts`/`fishaudio-tts`) as the pipeline TTS.
 - **`server/pipeline_server.py` + `satellite/simulate_satellite.py`** — a Wyoming pipeline server and satellite emulator used to validate the STT→agent→TTS core without hardware.
 - **`scripts/phase0a_roundtrip.py`** — bare-API round trip (WAV → STT → chat → TTS) with per-stage latency and cost reporting; every turn also appends metrics to `out/metrics.jsonl`.
 - **`scripts/test_tts_server.py`** — HA-mimicking Wyoming TTS client that measures time-to-first-audio.
 - **`scripts/custom_voice.py`** — list/preview/create/delete xAI voices, including custom voice cloning from a ≤120 s reference recording (`--create` requires the feature enabled on your xAI team; the console offers up to 30 free where available).
 - **`scripts/elevenlabs_voices.py`** — list the ElevenLabs voices on your account (including cloned ones) to find the `ELEVENLABS_VOICE_ID` for `.env`.
+- **`scripts/fishaudio_voices.py`** — list the FishAudio voice models on your account (including cloned ones) to find the `FISHAUDIO_VOICE_ID` for `.env`.
 - **`scripts/record_test_wav.py`** — 16 kHz mono test recordings on Windows.
 
 ## Development (without Docker)
