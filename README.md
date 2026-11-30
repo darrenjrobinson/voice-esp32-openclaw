@@ -24,6 +24,16 @@ ESP32-S3-BOX-3 ──── ESPHome native API (TCP 6053) ────┐
 
 **The key insight:** the ESP32 is the TCP *server* in the ESPHome native API — Home Assistant is just a client that subscribes as the voice-assistant peer. This bridge impersonates that client with [aioesphomeapi](https://pypi.org/project/aioesphomeapi/), so **the stock firmware needs zero changes** — no reflash, no YAML edits. Point it at the device and HA is out of the loop.
 
+## Privacy: what leaves your network
+
+This is **not** a local-only assistant. On every turn:
+
+- **Your recorded speech** (the audio captured after the wake word) is uploaded to the STT provider you select — xAI, ElevenLabs, or FishAudio.
+- **The transcript** is sent to your OpenClaw endpoint, together with the session key (`OPENCLAW_SESSION_KEY`). OpenClaw then sends it to whatever model provider your agent uses.
+- **The agent's reply text** is sent to the TTS provider you select.
+
+Each provider's own retention and training terms apply. Wake-word detection runs on the device, so nothing is sent until the wake word fires. Calls to the providers use HTTPS. The OpenClaw call is plain HTTP by default (`OPENCLAW_URL`); keep it on the same host or LAN, or point it at an HTTPS endpoint. Per-turn cost metrics (character counts, durations, provider names — no audio or text) are written to `out/metrics.jsonl` inside the container.
+
 ## Features
 
 - **Switchable STT/TTS providers** — `STT_PROVIDER` and `TTS_PROVIDER` select xAI, ElevenLabs, or FishAudio independently, so you can run everything on one provider or split them (e.g. cheap xAI STT + a FishAudio custom voice for TTS).
@@ -110,7 +120,7 @@ Say the wake word. Done.
 - **ElevenLabs free tier**: roughly 10 minutes of Flash TTS per month, max 2 concurrent requests (the bridge never exceeds this), and [attribution is required](https://elevenlabs.io/pricing) when you publish anything made with it.
 - **ElevenLabs audio path**: the API serves PCM at `ELEVENLABS_OUTPUT_RATE` (24 kHz on free tier); the bridge resamples to the device's advertised rate (48 kHz FLAC on the BOX-3) transparently, so no firmware or format concerns apply.
 - **FishAudio audio path**: the API serves PCM at `FISHAUDIO_OUTPUT_RATE` (44.1 kHz by default); resampled the same way as ElevenLabs. `FISHAUDIO_VOICE_ID` is the `reference_id` shown in a Fish Audio voice's share link (`fish.audio/app/text-to-speech/?modelId=<reference_id>`).
-- The spoken language for all three providers comes from `XAI_TTS_LANGUAGE` (default `en`).
+- **Language**: `XAI_TTS_LANGUAGE` sets the spoken language for all three providers. It defaults to `en`, but you can set any language code your providers support (for example `de`, `fr`, `ja`). `auto` drops the language hint from STT requests so the provider detects the spoken language.
 
 ### Applying `.env` changes to a running deployment
 
@@ -129,6 +139,26 @@ No `--build` is needed for env-only changes. Notes:
   docker inspect voice-bridge --format '{{range .Config.Env}}{{println .}}{{end}}' | grep PROVIDER
   ```
 - Containers only read `.env` at creation — editing the file does nothing until they are recreated (`restart` is not enough).
+
+### Container security
+
+Both containers run as a non-root user (UID 10001) with a read-only root filesystem, all Linux capabilities dropped and `no-new-privileges` set. Only `/tmp` and `out/` are writable (tmpfs). The base image is pinned by digest and Python dependencies are installed from `requirements-server.lock` with `--require-hashes`. To refresh the pins, regenerate the lockfile with `pip-compile --generate-hashes requirements-server.txt -o requirements-server.lock` and update the `FROM` digest in the `Dockerfile`.
+
+### Loopback-only OpenClaw
+
+If your OpenClaw gateway listens only on `127.0.0.1` (for example with `gateway.tailscale.mode=serve`), the bridge can't reach it from Docker's default network. Run the bridge with host networking through a local `docker-compose.override.yml`, which Compose loads automatically and `.gitignore` excludes:
+
+```yaml
+services:
+  voice-bridge:
+    network_mode: host
+    ports: !reset []
+    extra_hosts: !reset []
+    environment:
+      - OPENCLAW_URL=http://127.0.0.1:18789
+```
+
+Host networking removes the container's network isolation, so only use it when you need it.
 
 ## Device quirks this bridge already handles
 

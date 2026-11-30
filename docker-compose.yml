@@ -1,9 +1,21 @@
+# Least-privilege defaults shared by both services: non-root user (set in the
+# Dockerfile), read-only root filesystem, no Linux capabilities, no privilege
+# escalation. Only out/ (per-turn metrics) and /tmp are writable.
+x-hardening: &hardening
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  tmpfs:
+    - /tmp
+    - /app/out:uid=10001,gid=10001
+
 services:
   voice-wyoming:
     image: marvin/voice-bridge:latest
     build: .
     container_name: voice-wyoming
     restart: always
+    <<: *hardening
     ports:
       - "10200:10200"   # Wyoming TTS (Phase 1 — HA integration)
       # - "10300:10300" # Wyoming pipeline (Phase 2 — ESP32 direct)
@@ -28,14 +40,14 @@ services:
       - TTS_SAMPLE_RATE=${TTS_SAMPLE_RATE:-24000}
       - TTS_STREAMING=${TTS_STREAMING:-true}
       # Phase 2 (pipeline server) additionally needs:
-      - OPENCLAW_URL=${OPENCLAW_URL:-http://127.0.0.1:18789}
+      - OPENCLAW_URL=${OPENCLAW_URL:-http://host.docker.internal:18789}
       - OPENCLAW_API_KEY=${OPENCLAW_API_KEY:-}
       - OPENCLAW_SESSION_KEY=${OPENCLAW_SESSION_KEY:-agent:main:voice}
       - OPENCLAW_MODEL=${OPENCLAW_MODEL:-openclaw}
       - OPENCLAW_TIMEOUT_SECONDS=${OPENCLAW_TIMEOUT_SECONDS:-240}
       - LOG_LEVEL=${LOG_LEVEL:-INFO}
     extra_hosts:
-      - "host.docker.internal:host-gateway"   # reach agenthost OpenClaw from container
+      - "host.docker.internal:host-gateway"   # reach an OpenClaw on the Docker host
 
   # Phase 2: direct ESP32 bridge, no HA. Start with: docker compose --profile bridge up -d
   voice-bridge:
@@ -43,12 +55,14 @@ services:
     build: .
     container_name: voice-bridge
     restart: always
+    <<: *hardening
     profiles: ["bridge"]
     command: ["python", "-m", "server.esphome_bridge"]
-    # Host networking: the bridge reaches OpenClaw on 127.0.0.1 (needed when the
-    # gateway is bound to loopback, e.g. gateway.tailscale.mode=serve) and
-    # BRIDGE_HTTP_PORT (10400, the device's audio fetch endpoint) binds directly on the host.
-    network_mode: host
+    ports:
+      - "10400:10400"   # TTS fetch endpoint (the ESP32 downloads audio from here)
+    # OpenClaw bound to loopback only (e.g. gateway.tailscale.mode=serve)? The
+    # default bridge network can't reach 127.0.0.1 on the host. Use a local
+    # docker-compose.override.yml (gitignored) — see README "Loopback-only OpenClaw".
     environment:
       - STT_PROVIDER=${STT_PROVIDER:-xai}
       - TTS_PROVIDER=${TTS_PROVIDER:-xai}
@@ -69,7 +83,7 @@ services:
       - FISHAUDIO_OUTPUT_RATE=${FISHAUDIO_OUTPUT_RATE:-44100}
       - TTS_SAMPLE_RATE=${TTS_SAMPLE_RATE:-24000}
       - TTS_STREAMING=${TTS_STREAMING:-true}
-      - OPENCLAW_URL=${OPENCLAW_URL:-http://127.0.0.1:18789}
+      - OPENCLAW_URL=${OPENCLAW_URL:-http://host.docker.internal:18789}
       - OPENCLAW_API_KEY=${OPENCLAW_API_KEY:-}
       - OPENCLAW_SESSION_KEY=${OPENCLAW_SESSION_KEY:-agent:main:voice}
       - OPENCLAW_MODEL=${OPENCLAW_MODEL:-openclaw}
@@ -77,7 +91,7 @@ services:
       - ESP32_HOST=${ESP32_HOST}
       - ESP32_NOISE_PSK=${ESP32_NOISE_PSK}
       - BRIDGE_HTTP_PORT=10400
-      - BRIDGE_ADVERTISE_HOST=${BRIDGE_ADVERTISE_HOST:-192.168.6.40}  # container autodetect is wrong
+      - BRIDGE_ADVERTISE_HOST=${BRIDGE_ADVERTISE_HOST:-}  # set in .env: the Docker host LAN IP (autodetect inside a container returns the container IP)
       - BRIDGE_VOLUME=${BRIDGE_VOLUME:-1.0}
       - BRIDGE_CHUNKED=${BRIDGE_CHUNKED:-true}
       - BRIDGE_ACK_PHRASE=${BRIDGE_ACK_PHRASE-On it.}
