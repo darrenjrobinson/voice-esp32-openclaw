@@ -46,6 +46,7 @@ services:
       - OPENCLAW_MODEL=${OPENCLAW_MODEL:-openclaw}
       - OPENCLAW_TIMEOUT_SECONDS=${OPENCLAW_TIMEOUT_SECONDS:-240}
       - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      - LOG_TRANSCRIPTS=${LOG_TRANSCRIPTS:-false}
     extra_hosts:
       - "host.docker.internal:host-gateway"   # reach an OpenClaw on the Docker host
 
@@ -99,5 +100,6 @@ services:
       - VAD_SILENCE_SECONDS=${VAD_SILENCE_SECONDS:-0.8}
       - VAD_MAX_SECONDS=${VAD_MAX_SECONDS:-10}
       - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      - LOG_TRANSCRIPTS=${LOG_TRANSCRIPTS:-false}
     extra_hosts:
       - "host.docker.internal:host-gateway"

@@ -201,3 +201,15 @@ def load_config(require_xai_key: bool = True) -> Config:
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
     return cfg
+
+
+def log_transcripts_enabled() -> bool:
+    """LOG_TRANSCRIPTS=true opts in to writing transcripts to container logs and
+    out/metrics.jsonl. Off by default so speech content is not retained locally."""
+    return os.environ.get("LOG_TRANSCRIPTS", "false").strip().lower() in ("1", "true", "yes")
+
+
+def redact_text(text: str) -> str:
+    """Transcript for logs/metrics: the text itself if LOG_TRANSCRIPTS is on,
+    otherwise only its length."""
+    return text if log_transcripts_enabled() else f"<{len(text)} chars>"

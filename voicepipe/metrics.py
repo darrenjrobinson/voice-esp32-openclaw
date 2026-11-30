@@ -19,6 +19,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .config import redact_text
+
 XAI_STT_USD_PER_HOUR = 0.10
 XAI_TTS_USD_PER_MILLION_CHARS = 15.00
 ELEVENLABS_STT_USD_PER_HOUR = 0.22
@@ -110,7 +112,7 @@ class TurnMetrics:
             "phase": self.phase,
             "stages": {k: round(v, 4) for k, v in self.stages.items()},
             "total_seconds": round(self.total_seconds, 4),
-            "transcript": self.transcript,
+            "transcript": redact_text(self.transcript),
             "reply_chars": self.reply_chars,
             "stt_audio_seconds": round(self.stt_audio_seconds, 2),
             "tts_audio_seconds": round(self.tts_audio_seconds, 2),

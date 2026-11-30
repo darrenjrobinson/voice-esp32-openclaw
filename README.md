@@ -32,7 +32,7 @@ This is **not** a local-only assistant. On every turn:
 - **The transcript** is sent to your OpenClaw endpoint, together with the session key (`OPENCLAW_SESSION_KEY`). OpenClaw then sends it to whatever model provider your agent uses.
 - **The agent's reply text** is sent to the TTS provider you select.
 
-Each provider's own retention and training terms apply. Wake-word detection runs on the device, so nothing is sent until the wake word fires. Calls to the providers use HTTPS. The OpenClaw call is plain HTTP by default (`OPENCLAW_URL`); keep it on the same host or LAN, or point it at an HTTPS endpoint. Per-turn cost metrics (character counts, durations, provider names — no audio or text) are written to `out/metrics.jsonl` inside the container.
+Each provider's own retention and training terms apply. Wake-word detection runs on the device, so nothing is sent until the wake word fires. Calls to the providers use HTTPS. The OpenClaw call is plain HTTP by default (`OPENCLAW_URL`); keep it on the same host or LAN, or point it at an HTTPS endpoint. Locally, no audio is stored. Per-turn metrics (timings, character counts, durations, providers, cost) are written to `out/metrics.jsonl`, a tmpfs inside the container that is cleared when it restarts. Transcripts are **not** written to the metrics or the container logs unless you set `LOG_TRANSCRIPTS=true`; by default only their length is recorded.
 
 ## Features
 
@@ -80,7 +80,7 @@ Required `.env` values:
 | `ELEVENLABS_VOICE_ID` | `21m00T…` | Required when `TTS_PROVIDER=elevenlabs` — list yours with `python scripts/elevenlabs_voices.py` |
 | `FISHAUDIO_API_KEY` | `…` | Required when either provider is `fishaudio` |
 | `FISHAUDIO_VOICE_ID` | `51caaafea0…` | The voice's `reference_id` for `TTS_PROVIDER=fishaudio` (empty = Fish Audio's default voice); list yours with `python scripts/fishaudio_voices.py`. `FISHAUDIO_REFERENCE_ID` is accepted as an alias |
-| `OPENCLAW_URL` | `http://127.0.0.1:18789` | Chat completions endpoint. The bridge uses host networking, so the compose default reaches an OpenClaw on the same host — including one bound to loopback only (e.g. behind Tailscale Serve) |
+| `OPENCLAW_URL` | `http://host.docker.internal:18789` | Chat completions endpoint. The compose default reaches an OpenClaw on the Docker host. If the gateway listens on loopback only (e.g. behind Tailscale Serve), see [Loopback-only OpenClaw](#loopback-only-openclaw) |
 | `OPENCLAW_API_KEY` | `…` | Bearer token if the endpoint requires auth |
 | `ESP32_HOST` | `192.168.4.123` | Device IP or `.local` name |
 | `ESP32_NOISE_PSK` | *(empty)* | Only if the device's API is encrypted |
@@ -108,6 +108,7 @@ Say the wake word. Done.
 | `BRIDGE_VOLUME` | `1.0` | Device volume set before each reply (`0` = leave alone) |
 | `BRIDGE_ACK_PHRASE` | `On it.` | Spoken while the agent thinks; empty disables. Synthesized once, cached |
 | `BRIDGE_CHUNKED` | `true` | Sentence-chunked playback |
+| `LOG_TRANSCRIPTS` | `false` | `true` writes transcripts to the container logs and `out/metrics.jsonl`. Off by default: only their length is recorded |
 | `OPENCLAW_SYSTEM_PROMPT` | *(spoken-brevity prompt)* | System message steering reply length/register |
 | `OPENCLAW_SESSION_KEY` | `agent:main:voice` | Session identity sent to OpenClaw (via the `user` field; `OPENCLAW_SESSION_MODE=header` sends `X-Session-Key` instead) |
 | `VAD_THRESHOLD` | `500` | Mean-\|amplitude\| speech gate. The BOX-3 mic runs quiet — `60` worked here (speech peaks 130–350, ambient 10–30). Per-turn level stats are logged for tuning |

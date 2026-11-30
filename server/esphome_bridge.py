@@ -44,7 +44,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from voicepipe.audio import PcmAudio, build_wav_bytes, encode_flac, normalize_pcm, parse_wav_bytes
-from voicepipe.config import Config, load_config
+from voicepipe.config import Config, load_config, redact_text
 from voicepipe.metrics import TurnMetrics, append_metrics
 from voicepipe.openclaw_client import OpenClawClient
 from voicepipe.providers import create_stt_client, create_tts_client
@@ -271,7 +271,7 @@ class VoiceBridge:
                     url, _ = await self._start_tts_relay(reply)
                 self._event(VAEvent.VOICE_ASSISTANT_TTS_END, {"url": url})
                 self._event(VAEvent.VOICE_ASSISTANT_RUN_END)
-            log.info("turn complete: %r -> %d chars", stt.text, len(reply))
+            log.info("turn complete: %s -> %d chars", redact_text(stt.text), len(reply))
         except asyncio.CancelledError:
             log.info("turn cancelled")
             raise

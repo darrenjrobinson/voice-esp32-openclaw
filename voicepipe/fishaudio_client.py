@@ -27,7 +27,7 @@ from typing import AsyncIterator
 import aiohttp
 
 from .audio import PcmAudio, StreamResampler, build_wav_bytes, resample_pcm
-from .config import Config
+from .config import Config, redact_text
 from .xai_client import STTResult, TTSResult
 
 log = logging.getLogger("voicepipe.fishaudio")
@@ -66,7 +66,7 @@ class FishAudioClient:
             duration_seconds=float(body.get("duration", 0.0)),
             raw=body,
         )
-        log.info("STT: %.1fs audio -> %r", result.duration_seconds, result.text)
+        log.info("STT: %.1fs audio -> %s", result.duration_seconds, redact_text(result.text))
         return result
 
     async def _tts_request(self, text: str, voice: str | None, stream: bool) -> aiohttp.ClientResponse:
