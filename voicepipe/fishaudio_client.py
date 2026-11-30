@@ -74,11 +74,13 @@ class FishAudioClient:
         limit is concurrency-based per pricing tier)."""
         payload = {
             "text": text,
-            "reference_id": voice or self._cfg.fishaudio_voice_id,
             "format": "pcm",
             "sample_rate": self._cfg.fishaudio_output_rate,
-            "latency": "balanced" if stream else "normal",
+            "latency": self._cfg.fishaudio_latency or ("balanced" if stream else "normal"),
         }
+        reference_id = voice or self._cfg.fishaudio_voice_id
+        if reference_id:  # omitted -> Fish Audio's default voice
+            payload["reference_id"] = reference_id
         headers = {
             **self._headers,
             "model": self._cfg.fishaudio_tts_model,

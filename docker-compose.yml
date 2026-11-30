@@ -18,12 +18,20 @@ services:
       - ELEVENLABS_TTS_MODEL=${ELEVENLABS_TTS_MODEL:-eleven_flash_v2_5}
       - ELEVENLABS_STT_MODEL=${ELEVENLABS_STT_MODEL:-scribe_v1}
       - ELEVENLABS_OUTPUT_RATE=${ELEVENLABS_OUTPUT_RATE:-24000}
+      - FISHAUDIO_API_KEY=${FISHAUDIO_API_KEY:-}
+      - FISHAUDIO_VOICE_ID=${FISHAUDIO_VOICE_ID:-}
+      - FISHAUDIO_REFERENCE_ID=${FISHAUDIO_REFERENCE_ID:-}
+      - FISHAUDIO_TTS_MODEL=${FISHAUDIO_TTS_MODEL:-}
+      - FISHAUDIO_MODEL=${FISHAUDIO_MODEL:-}
+      - FISHAUDIO_LATENCY=${FISHAUDIO_LATENCY:-}
+      - FISHAUDIO_OUTPUT_RATE=${FISHAUDIO_OUTPUT_RATE:-44100}
       - TTS_SAMPLE_RATE=${TTS_SAMPLE_RATE:-24000}
       - TTS_STREAMING=${TTS_STREAMING:-true}
       # Phase 2 (pipeline server) additionally needs:
-      - OPENCLAW_URL=${OPENCLAW_URL:-http://host.docker.internal:18789}
+      - OPENCLAW_URL=${OPENCLAW_URL:-http://127.0.0.1:18789}
       - OPENCLAW_API_KEY=${OPENCLAW_API_KEY:-}
       - OPENCLAW_SESSION_KEY=${OPENCLAW_SESSION_KEY:-agent:main:voice}
+      - OPENCLAW_MODEL=${OPENCLAW_MODEL:-openclaw}
       - OPENCLAW_TIMEOUT_SECONDS=${OPENCLAW_TIMEOUT_SECONDS:-240}
       - LOG_LEVEL=${LOG_LEVEL:-INFO}
     extra_hosts:
@@ -37,8 +45,10 @@ services:
     restart: always
     profiles: ["bridge"]
     command: ["python", "-m", "server.esphome_bridge"]
-    ports:
-      - "10400:10400"   # TTS fetch endpoint (the ESP32 downloads audio from here)
+    # Host networking: the bridge reaches OpenClaw on 127.0.0.1 (needed when the
+    # gateway is bound to loopback, e.g. gateway.tailscale.mode=serve) and
+    # BRIDGE_HTTP_PORT (10400, the device's audio fetch endpoint) binds directly on the host.
+    network_mode: host
     environment:
       - STT_PROVIDER=${STT_PROVIDER:-xai}
       - TTS_PROVIDER=${TTS_PROVIDER:-xai}
@@ -50,11 +60,19 @@ services:
       - ELEVENLABS_TTS_MODEL=${ELEVENLABS_TTS_MODEL:-eleven_flash_v2_5}
       - ELEVENLABS_STT_MODEL=${ELEVENLABS_STT_MODEL:-scribe_v1}
       - ELEVENLABS_OUTPUT_RATE=${ELEVENLABS_OUTPUT_RATE:-24000}
+      - FISHAUDIO_API_KEY=${FISHAUDIO_API_KEY:-}
+      - FISHAUDIO_VOICE_ID=${FISHAUDIO_VOICE_ID:-}
+      - FISHAUDIO_REFERENCE_ID=${FISHAUDIO_REFERENCE_ID:-}
+      - FISHAUDIO_TTS_MODEL=${FISHAUDIO_TTS_MODEL:-}
+      - FISHAUDIO_MODEL=${FISHAUDIO_MODEL:-}
+      - FISHAUDIO_LATENCY=${FISHAUDIO_LATENCY:-}
+      - FISHAUDIO_OUTPUT_RATE=${FISHAUDIO_OUTPUT_RATE:-44100}
       - TTS_SAMPLE_RATE=${TTS_SAMPLE_RATE:-24000}
       - TTS_STREAMING=${TTS_STREAMING:-true}
-      - OPENCLAW_URL=${OPENCLAW_URL:-http://host.docker.internal:18789}
+      - OPENCLAW_URL=${OPENCLAW_URL:-http://127.0.0.1:18789}
       - OPENCLAW_API_KEY=${OPENCLAW_API_KEY:-}
       - OPENCLAW_SESSION_KEY=${OPENCLAW_SESSION_KEY:-agent:main:voice}
+      - OPENCLAW_MODEL=${OPENCLAW_MODEL:-openclaw}
       - OPENCLAW_TIMEOUT_SECONDS=${OPENCLAW_TIMEOUT_SECONDS:-240}
       - ESP32_HOST=${ESP32_HOST}
       - ESP32_NOISE_PSK=${ESP32_NOISE_PSK}

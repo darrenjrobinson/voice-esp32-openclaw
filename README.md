@@ -69,8 +69,8 @@ Required `.env` values:
 | `ELEVENLABS_API_KEY` | `sk_…` | Required when either provider is `elevenlabs` |
 | `ELEVENLABS_VOICE_ID` | `21m00T…` | Required when `TTS_PROVIDER=elevenlabs` — list yours with `python scripts/elevenlabs_voices.py` |
 | `FISHAUDIO_API_KEY` | `…` | Required when either provider is `fishaudio` |
-| `FISHAUDIO_VOICE_ID` | `51caaafea0…` | Required when `TTS_PROVIDER=fishaudio` — the voice's `reference_id`; list yours with `python scripts/fishaudio_voices.py` |
-| `OPENCLAW_URL` | `http://host.docker.internal:18789` | Chat completions endpoint (compose default reaches an OpenClaw on the Docker host) |
+| `FISHAUDIO_VOICE_ID` | `51caaafea0…` | The voice's `reference_id` for `TTS_PROVIDER=fishaudio` (empty = Fish Audio's default voice); list yours with `python scripts/fishaudio_voices.py`. `FISHAUDIO_REFERENCE_ID` is accepted as an alias |
+| `OPENCLAW_URL` | `http://127.0.0.1:18789` | Chat completions endpoint. The bridge uses host networking, so the compose default reaches an OpenClaw on the same host — including one bound to loopback only (e.g. behind Tailscale Serve) |
 | `OPENCLAW_API_KEY` | `…` | Bearer token if the endpoint requires auth |
 | `ESP32_HOST` | `192.168.4.123` | Device IP or `.local` name |
 | `ESP32_NOISE_PSK` | *(empty)* | Only if the device's API is encrypted |
@@ -92,7 +92,8 @@ Say the wake word. Done.
 | `ELEVENLABS_TTS_MODEL` | `eleven_flash_v2_5` | Lowest-latency, half-price model — right for a voice assistant. `eleven_turbo_v2_5` or `eleven_multilingual_v2` trade latency/cost for quality |
 | `ELEVENLABS_STT_MODEL` | `scribe_v1` | ElevenLabs transcription model |
 | `ELEVENLABS_OUTPUT_RATE` | `24000` | PCM rate requested from the API (free tier caps at 24000; 44100 needs Pro). Resampled locally to the device's rate — no quality knob to worry about |
-| `FISHAUDIO_TTS_MODEL` | `s1` | FishAudio TTS model (`s1`, `s2-pro`, `s2.1-pro`, or the free `s2.1-pro-free`) |
+| `FISHAUDIO_TTS_MODEL` | `s1` | FishAudio TTS model (`s1`, `s2-pro`, `s2.1-pro`, or the free `s2.1-pro-free`). `FISHAUDIO_MODEL` is accepted as an alias |
+| `FISHAUDIO_LATENCY` | *(empty)* | `balanced` (lowest time-to-first-audio) or `normal` (best quality). Empty = `balanced` when streaming, `normal` for batch |
 | `FISHAUDIO_OUTPUT_RATE` | `44100` | PCM rate requested from the API. Resampled locally to the device's rate |
 | `BRIDGE_VOLUME` | `1.0` | Device volume set before each reply (`0` = leave alone) |
 | `BRIDGE_ACK_PHRASE` | `On it.` | Spoken while the agent thinks; empty disables. Synthesized once, cached |
