@@ -24,6 +24,16 @@ ESP32-S3-BOX-3 ──── ESPHome native API (TCP 6053) ────┐
 
 **The key insight:** the ESP32 is the TCP *server* in the ESPHome native API — Home Assistant is just a client that subscribes as the voice-assistant peer. This bridge impersonates that client with [aioesphomeapi](https://pypi.org/project/aioesphomeapi/), so **the stock firmware needs zero changes** — no reflash, no YAML edits. Point it at the device and HA is out of the loop.
 
+## Privacy: what leaves your network
+
+This is **not** a local-only assistant. On every turn:
+
+- **Your recorded speech** (the audio captured after the wake word) is uploaded to the STT provider you select — xAI, ElevenLabs, or FishAudio.
+- **The transcript** is sent to your OpenClaw endpoint, together with the session key (`OPENCLAW_SESSION_KEY`). OpenClaw then sends it to whatever model provider your agent uses.
+- **The agent's reply text** is sent to the TTS provider you select.
+
+Each provider's own retention and training terms apply. Wake-word detection runs on the device, so nothing is sent until the wake word fires. Calls to the providers use HTTPS. The OpenClaw call is plain HTTP by default (`OPENCLAW_URL`); keep it on the same host or LAN, or point it at an HTTPS endpoint. Per-turn cost metrics (character counts, durations, provider names — no audio or text) are written to `out/metrics.jsonl` inside the container.
+
 ## Features
 
 - **Switchable STT/TTS providers** — `STT_PROVIDER` and `TTS_PROVIDER` select xAI, ElevenLabs, or FishAudio independently, so you can run everything on one provider or split them (e.g. cheap xAI STT + a FishAudio custom voice for TTS).
@@ -69,8 +79,8 @@ Required `.env` values:
 | `ELEVENLABS_API_KEY` | `sk_…` | Required when either provider is `elevenlabs` |
 | `ELEVENLABS_VOICE_ID` | `21m00T…` | Required when `TTS_PROVIDER=elevenlabs` — list yours with `python scripts/elevenlabs_voices.py` |
 | `FISHAUDIO_API_KEY` | `…` | Required when either provider is `fishaudio` |
-| `FISHAUDIO_VOICE_ID` | `51caaafea0…` | Required when `TTS_PROVIDER=fishaudio` — the voice's `reference_id`; list yours with `python scripts/fishaudio_voices.py` |
-| `OPENCLAW_URL` | `http://host.docker.internal:18789` | Chat completions endpoint (compose default reaches an OpenClaw on the Docker host) |
+| `FISHAUDIO_VOICE_ID` | `51caaafea0…` | The voice's `reference_id` for `TTS_PROVIDER=fishaudio` (empty = Fish Audio's default voice); list yours with `python scripts/fishaudio_voices.py`. `FISHAUDIO_REFERENCE_ID` is accepted as an alias |
+| `OPENCLAW_URL` | `http://127.0.0.1:18789` | Chat completions endpoint. The bridge uses host networking, so the compose default reaches an OpenClaw on the same host — including one bound to loopback only (e.g. behind Tailscale Serve) |
 | `OPENCLAW_API_KEY` | `…` | Bearer token if the endpoint requires auth |
 | `ESP32_HOST` | `192.168.4.123` | Device IP or `.local` name |
 | `ESP32_NOISE_PSK` | *(empty)* | Only if the device's API is encrypted |
@@ -92,7 +102,8 @@ Say the wake word. Done.
 | `ELEVENLABS_TTS_MODEL` | `eleven_flash_v2_5` | Lowest-latency, half-price model — right for a voice assistant. `eleven_turbo_v2_5` or `eleven_multilingual_v2` trade latency/cost for quality |
 | `ELEVENLABS_STT_MODEL` | `scribe_v1` | ElevenLabs transcription model |
 | `ELEVENLABS_OUTPUT_RATE` | `24000` | PCM rate requested from the API (free tier caps at 24000; 44100 needs Pro). Resampled locally to the device's rate — no quality knob to worry about |
-| `FISHAUDIO_TTS_MODEL` | `s1` | FishAudio TTS model (`s1`, `s2-pro`, `s2.1-pro`, or the free `s2.1-pro-free`) |
+| `FISHAUDIO_TTS_MODEL` | `s1` | FishAudio TTS model (`s1`, `s2-pro`, `s2.1-pro`, or the free `s2.1-pro-free`). `FISHAUDIO_MODEL` is accepted as an alias |
+| `FISHAUDIO_LATENCY` | *(empty)* | `balanced` (lowest time-to-first-audio) or `normal` (best quality). Empty = `balanced` when streaming, `normal` for batch |
 | `FISHAUDIO_OUTPUT_RATE` | `44100` | PCM rate requested from the API. Resampled locally to the device's rate |
 | `BRIDGE_VOLUME` | `1.0` | Device volume set before each reply (`0` = leave alone) |
 | `BRIDGE_ACK_PHRASE` | `On it.` | Spoken while the agent thinks; empty disables. Synthesized once, cached |
@@ -109,7 +120,7 @@ Say the wake word. Done.
 - **ElevenLabs free tier**: roughly 10 minutes of Flash TTS per month, max 2 concurrent requests (the bridge never exceeds this), and [attribution is required](https://elevenlabs.io/pricing) when you publish anything made with it.
 - **ElevenLabs audio path**: the API serves PCM at `ELEVENLABS_OUTPUT_RATE` (24 kHz on free tier); the bridge resamples to the device's advertised rate (48 kHz FLAC on the BOX-3) transparently, so no firmware or format concerns apply.
 - **FishAudio audio path**: the API serves PCM at `FISHAUDIO_OUTPUT_RATE` (44.1 kHz by default); resampled the same way as ElevenLabs. `FISHAUDIO_VOICE_ID` is the `reference_id` shown in a Fish Audio voice's share link (`fish.audio/app/text-to-speech/?modelId=<reference_id>`).
-- The spoken language for all three providers comes from `XAI_TTS_LANGUAGE` (default `en`).
+- **Language**: `XAI_TTS_LANGUAGE` sets the spoken language for all three providers. It defaults to `en`, but you can set any language code your providers support (for example `de`, `fr`, `ja`). `auto` drops the language hint from STT requests so the provider detects the spoken language.
 
 ### Applying `.env` changes to a running deployment
 
@@ -128,6 +139,26 @@ No `--build` is needed for env-only changes. Notes:
   docker inspect voice-bridge --format '{{range .Config.Env}}{{println .}}{{end}}' | grep PROVIDER
   ```
 - Containers only read `.env` at creation — editing the file does nothing until they are recreated (`restart` is not enough).
+
+### Container security
+
+Both containers run as a non-root user (UID 10001) with a read-only root filesystem, all Linux capabilities dropped and `no-new-privileges` set. Only `/tmp` and `out/` are writable (tmpfs). The base image is pinned by digest and Python dependencies are installed from `requirements-server.lock` with `--require-hashes`. To refresh the pins, regenerate the lockfile with `pip-compile --generate-hashes requirements-server.txt -o requirements-server.lock` and update the `FROM` digest in the `Dockerfile`.
+
+### Loopback-only OpenClaw
+
+If your OpenClaw gateway listens only on `127.0.0.1` (for example with `gateway.tailscale.mode=serve`), the bridge can't reach it from Docker's default network. Run the bridge with host networking through a local `docker-compose.override.yml`, which Compose loads automatically and `.gitignore` excludes:
+
+```yaml
+services:
+  voice-bridge:
+    network_mode: host
+    ports: !reset []
+    extra_hosts: !reset []
+    environment:
+      - OPENCLAW_URL=http://127.0.0.1:18789
+```
+
+Host networking removes the container's network isolation, so only use it when you need it.
 
 ## Device quirks this bridge already handles
 
