@@ -179,7 +179,24 @@ Also: xAI's `/v1/tts` returns **raw audio** by default (base64-JSON only with `w
 
 ## Cost analysis
 
-Per-turn metrics (with providers, USD, and ElevenLabs credits) are appended to `out/metrics.jsonl` on every turn. Rates the cost model uses (confirmed 2026-07):
+Per-turn metrics (with providers, USD, and ElevenLabs credits) are appended to `out/metrics.jsonl` inside the container on every turn. Read them with:
+
+```bash
+docker exec voice-bridge cat out/metrics.jsonl
+```
+
+`out/` is a tmpfs, so the file starts empty whenever the container restarts or is recreated. To keep a running history (for example to track a monthly credit allowance), mount a host directory in a local `docker-compose.override.yml`:
+
+```yaml
+services:
+  voice-bridge:
+    tmpfs: !override
+      - /tmp             # drop the default out/ tmpfs
+    volumes:
+      - ./out:/app/out   # host directory must be writable by UID 10001
+```
+
+Rates the cost model uses (confirmed 2026-07):
 
 | Stage | xAI | ElevenLabs | FishAudio |
 |---|---|---|---|
@@ -198,7 +215,7 @@ A typical turn (a ~4 s question, ~300-char spoken reply):
 
 Practical notes:
 
-- **The ElevenLabs free tier's 10k credits/month ≈ 65–70 such turns** on Flash (about 10 minutes of speech). The `tts_credits` field in `metrics.jsonl` lets you track burn.
+- **The ElevenLabs free tier's 10k credits/month ≈ 65–70 such turns** on Flash (about 10 minutes of speech). The `tts_credits` field in `metrics.jsonl` lets you track burn (persist `out/` as shown above to keep a full month).
 - STT is cheap on any provider — the split combo (xAI STT + ElevenLabs/FishAudio TTS) saves a fraction of a cent per turn over using the same provider for both, so choose STT by accuracy/latency preference rather than cost; TTS is where the money goes (except on FishAudio's free `s2.1-pro-free` model, which has none).
 - The ack phrase is synthesized once per container start (~23 chars), then cached.
 - Agent (OpenClaw) costs are whatever your agent burns — not counted here.

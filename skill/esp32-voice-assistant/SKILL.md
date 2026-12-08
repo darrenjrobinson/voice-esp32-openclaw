@@ -82,7 +82,7 @@ Each provider's own retention and training terms apply. Wake-word detection runs
 | `VAD_SILENCE_SECONDS` / `VAD_MAX_SECONDS` | `0.8` / `10` | End-of-utterance silence and capture cap |
 | `TTS_STREAMING` | `true` | Stream synthesis for fastest time-to-first-audio |
 
-Per-turn cost metrics (USD + ElevenLabs credits) are appended to `out/metrics.jsonl`. A typical turn costs ~$0.005 (all-xAI or all-FishAudio) to ~$0.015 (ElevenLabs TTS).
+Per-turn cost metrics (USD + ElevenLabs credits) are appended to `out/metrics.jsonl` inside the container (`docker exec voice-bridge cat out/metrics.jsonl`); it is cleared when the container restarts unless you mount `out/` (see the README). A typical turn costs ~$0.005 (all-xAI or all-FishAudio) to ~$0.015 (ElevenLabs TTS).
 
 ## Troubleshooting
 
