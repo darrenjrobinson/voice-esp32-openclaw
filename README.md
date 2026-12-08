@@ -67,8 +67,11 @@ Each provider's own retention and training terms apply. Wake-word detection runs
 ```bash
 git clone https://github.com/darrenjrobinson/voice-esp32-openclaw.git
 cd voice-esp32-openclaw
+git checkout v1.2.0     # a tagged release; see Releases for the latest
 cp .env.example .env    # then edit:
 ```
+
+Build from a tagged [release](https://github.com/darrenjrobinson/voice-esp32-openclaw/releases) rather than `main`. Each release notes its commit, and the ClawHub skill pins the exact commit it was published with.
 
 Required `.env` values:
 
