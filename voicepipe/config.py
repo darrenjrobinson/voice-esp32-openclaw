@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 
 from dotenv import load_dotenv
 
-VALID_SAMPLE_RATES = {8000, 16000, 22050, 24000, 44100, 48000}
+VALID_SAMPLE_RATES = {8000, 16000, 22050, 24000, 32000, 44100, 48000}
 
 
 @dataclass
@@ -45,6 +45,9 @@ class Config:
     # PCM rate requested from the FishAudio API. Audio is resampled to the
     # requested rate automatically.
     fishaudio_output_rate: int = 44100
+    # "balanced" (lowest time-to-first-audio) | "normal" (best quality).
+    # Empty = balanced when streaming, normal for batch synthesis.
+    fishaudio_latency: str = ""
     tts_sample_rate: int = 24000
     wyoming_host: str = "127.0.0.1"
     wyoming_port: int = 10300
@@ -107,15 +110,29 @@ def load_config(require_xai_key: bool = True) -> Config:
         )
 
     fishaudio_api_key = os.environ.get("FISHAUDIO_API_KEY", "").strip()
-    fishaudio_voice_id = os.environ.get("FISHAUDIO_VOICE_ID", "").strip()
+    # FISHAUDIO_REFERENCE_ID / FISHAUDIO_MODEL are accepted as aliases (the
+    # names Fish Audio's own API docs use).
+    fishaudio_voice_id = (
+        os.environ.get("FISHAUDIO_VOICE_ID", "").strip()
+        or os.environ.get("FISHAUDIO_REFERENCE_ID", "").strip()
+    )
+    fishaudio_tts_model = (
+        os.environ.get("FISHAUDIO_TTS_MODEL", "").strip()
+        or os.environ.get("FISHAUDIO_MODEL", "").strip()
+        or Config.fishaudio_tts_model
+    )
+    fishaudio_latency = os.environ.get("FISHAUDIO_LATENCY", "").strip().lower()
+    if fishaudio_latency not in ("", "balanced", "normal"):
+        raise SystemExit(f"FISHAUDIO_LATENCY={fishaudio_latency!r} invalid; use 'balanced' or 'normal'")
     if require_xai_key and "fishaudio" in (stt_provider, tts_provider) and not fishaudio_api_key:
         raise SystemExit(
             "FISHAUDIO_API_KEY is not set but a 'fishaudio' provider is selected."
         )
-    if require_xai_key and tts_provider == "fishaudio" and not fishaudio_voice_id:
-        raise SystemExit(
-            "FISHAUDIO_VOICE_ID is not set (TTS_PROVIDER=fishaudio). "
-            "Run `python scripts/fishaudio_voices.py` to list your voices."
+    if tts_provider == "fishaudio" and not fishaudio_voice_id:
+        # Not fatal: Fish Audio falls back to its default voice.
+        print(
+            "FISHAUDIO_VOICE_ID is not set — using Fish Audio's default voice. "
+            "Run `python scripts/fishaudio_voices.py` to list yours."
         )
 
     fishaudio_output_rate = int(os.environ.get("FISHAUDIO_OUTPUT_RATE", "44100"))
@@ -157,8 +174,9 @@ def load_config(require_xai_key: bool = True) -> Config:
         elevenlabs_output_rate=elevenlabs_output_rate,
         fishaudio_api_key=fishaudio_api_key,
         fishaudio_voice_id=fishaudio_voice_id,
-        fishaudio_tts_model=os.environ.get("FISHAUDIO_TTS_MODEL", Config.fishaudio_tts_model),
+        fishaudio_tts_model=fishaudio_tts_model,
         fishaudio_output_rate=fishaudio_output_rate,
+        fishaudio_latency=fishaudio_latency,
         tts_sample_rate=tts_sample_rate,
         wyoming_host=os.environ.get("WYOMING_HOST", Config.wyoming_host),
         wyoming_port=int(os.environ.get("WYOMING_PORT", str(Config.wyoming_port))),
@@ -183,3 +201,15 @@ def load_config(require_xai_key: bool = True) -> Config:
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
     return cfg
+
+
+def log_transcripts_enabled() -> bool:
+    """LOG_TRANSCRIPTS=true opts in to writing transcripts to container logs and
+    out/metrics.jsonl. Off by default so speech content is not retained locally."""
+    return os.environ.get("LOG_TRANSCRIPTS", "false").strip().lower() in ("1", "true", "yes")
+
+
+def redact_text(text: str) -> str:
+    """Transcript for logs/metrics: the text itself if LOG_TRANSCRIPTS is on,
+    otherwise only its length."""
+    return text if log_transcripts_enabled() else f"<{len(text)} chars>"
