@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import sys
 import threading
 from pathlib import Path
@@ -116,8 +117,6 @@ async def run(args: argparse.Namespace) -> None:
             output_rate=args.output_rate,
             playback_delay_ms=PLAYBACK_DELAY_MS,
         )
-        await conv.connect()
-        sink.speaker = SpeakerBuffer(conv.output_rate, PLAYBACK_DELAY_MS)
 
         def mic_callback(indata, frames, time_info, status) -> None:
             loop.call_soon_threadsafe(conv.feed_audio, bytes(indata))
@@ -125,22 +124,40 @@ async def run(args: argparse.Namespace) -> None:
         def speaker_callback(outdata, frames, time_info, status) -> None:
             outdata[:] = sink.speaker.read(len(outdata))
 
-        mic = sd.RawInputStream(
-            samplerate=MIC_RATE, channels=1, dtype="int16", blocksize=MIC_BLOCK,
-            device=args.input_device, callback=mic_callback,
-        )
-        speaker = sd.RawOutputStream(
-            samplerate=conv.output_rate, channels=1, dtype="int16",
-            device=args.output_device, callback=speaker_callback,
-        )
-        with mic, speaker:
-            print("Live 3 is listening. Speak; talk over a reply to interrupt it. Ctrl+C to stop.")
-            try:
+        # Everything from connect() on sits inside the try: once the session
+        # is open it is being billed, so it must be closed (and its cost
+        # recorded) even if an audio device then fails to open.
+        try:
+            await conv.connect()
+            sink.speaker = SpeakerBuffer(conv.output_rate, PLAYBACK_DELAY_MS)
+            with contextlib.ExitStack() as audio:
+
+                def open_stream(stream) -> None:
+                    # Register the close as soon as the stream exists, before
+                    # starting it: a failure starting this stream, or creating
+                    # the next one, then still closes everything opened so far.
+                    audio.callback(stream.close)
+                    stream.start()
+
+                open_stream(
+                    sd.RawInputStream(
+                        samplerate=MIC_RATE, channels=1, dtype="int16", blocksize=MIC_BLOCK,
+                        device=args.input_device, callback=mic_callback,
+                    )
+                )
+                open_stream(
+                    sd.RawOutputStream(
+                        samplerate=conv.output_rate, channels=1, dtype="int16",
+                        device=args.output_device, callback=speaker_callback,
+                    )
+                )
+                print("Live 3 is listening. Speak; talk over a reply to interrupt it. Ctrl+C to stop.")
                 await conv.run()
                 print("The session ended.")
-            finally:
-                await conv.close()
-                seconds = conv.session.billed_seconds
+        finally:
+            await conv.close()
+            seconds = conv.session.billed_seconds
+            if seconds:
                 print(f"\nSession: {seconds:.0f}s, about ${seconds / 3600:.4f}")
 
 
