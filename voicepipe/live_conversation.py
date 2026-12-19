@@ -75,6 +75,8 @@ class _Reply:
     turn_text: str  # what the caller said
     user_text: str  # what is sent to the agent (may carry an interruption note)
     for_: str | None = None  # eager_id while speculative
+    # The interruption note this request was built with (None = there was none)
+    heard_note: str | None = None
     eager_id: str | None = None
     committed_at: float | None = None
     first_token_at: float | None = None
@@ -113,7 +115,9 @@ class LiveConversation:
         self._reply: _Reply | None = None  # the committed turn's reply
         self._spec: _Reply | None = None  # speculative reply for a turn.eager
         self._interrupt_seen: set[str] = set()
-        self._heard_note = ""  # what the caller heard of a reply they cut off
+        # What the caller heard of a reply they cut off, to pass on with the
+        # next turn. None = nothing to pass on.
+        self._heard_note: str | None = None
         self._turns = 0
         self._closed = False
 
@@ -264,7 +268,17 @@ class LiveConversation:
         self._turns += 1
 
         approved = event.get("approved_eager_id")
-        if self._spec is not None and approved and self._spec.eager_id == approved:
+        spec = self._spec
+        # The speculative request is only usable if it was told about any
+        # pending interruption; one that started before the note existed
+        # (the old reply's reply.done can land after turn.eager) is redone.
+        reusable = (
+            spec is not None
+            and bool(approved)
+            and spec.eager_id == approved
+            and (self._heard_note is None or spec.heard_note == self._heard_note)
+        )
+        if reusable:
             # Fish releases the reply we were already preparing
             self._cancel_task(self._reply)
             self._reply, self._spec = self._spec, None
@@ -285,21 +299,29 @@ class LiveConversation:
             self._reply = self._start_reply(reply_id=f"r-{turn_id}", turn_text=text)
             self._reply.committed_at = time.perf_counter()
             self._reply.approved.set()
+        # Either way the request answering this turn carried the note, so it
+        # is delivered. Only a committed turn consumes it: a speculation that
+        # is dropped leaves it queued for the next attempt.
+        self._heard_note = None
         await self._sink.on_turn_committed(turn_id, text)
 
     def _start_reply(
         self, *, reply_id: str, turn_text: str, for_: str | None = None, eager_id: str | None = None
     ) -> _Reply:
         user_text = turn_text
-        if self._heard_note and eager_id is None:
+        note = self._heard_note
+        if note:
             # OpenClaw keeps its own history, which holds the whole previous
-            # reply even though the caller cut it off part-way.
+            # reply even though the caller cut it off part-way. Speculative
+            # requests carry this too; _on_committed decides when it is spent.
             user_text = (
                 "[Voice context: the user interrupted your previous spoken reply. "
-                f'They heard only this much of it: "{self._heard_note}"]\n{turn_text}'
+                f'They heard only this much of it: "{note}"]\n{turn_text}'
             )
-            self._heard_note = ""
-        reply = _Reply(reply_id=reply_id, turn_text=turn_text, user_text=user_text, for_=for_, eager_id=eager_id)
+        reply = _Reply(
+            reply_id=reply_id, turn_text=turn_text, user_text=user_text,
+            for_=for_, eager_id=eager_id, heard_note=note,
+        )
         reply.task = asyncio.create_task(self._stream_reply(reply))
         return reply
 
