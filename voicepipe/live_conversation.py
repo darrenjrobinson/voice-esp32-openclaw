@@ -1,0 +1,397 @@
+"""Live 3 conversation core: Fish Duplex session + OpenClaw, transport-agnostic.
+
+Fish Audio's Live 3 listens, decides when the caller's turn is over, and
+speaks; OpenClaw stays the brain. This module is the glue between them and
+knows nothing about where audio comes from or goes to — a transport (the
+ESP32 bridge, the local mic/speaker client) feeds caller PCM in and receives
+events through a LiveSink.
+
+Per turn:
+  turn.committed {text}  -> stream the text to OpenClaw
+  OpenClaw text deltas   -> reply.text frames (Fish speaks as text arrives)
+  audio frames           -> sink.on_audio (continuous, silence included)
+  reply.interrupted      -> the caller talked over the reply: stop the agent
+                            request, tell the sink to drop queued audio
+  reply.done             -> metrics; remember what was actually heard
+
+If the agent is slow to produce its first words (tool work), the configured
+acknowledgment phrase is spoken first, on the same reply, so the wait is
+never silent.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from dataclasses import dataclass, field
+from typing import Any
+
+import aiohttp
+
+from .config import Config
+from .fish_duplex import DuplexError, FishDuplexSession, split_utf8
+from .metrics import LIVE3_PROVIDER, TurnMetrics, append_metrics, append_record, live3_session_record
+from .openclaw_client import OpenClawClient
+
+log = logging.getLogger("voicepipe.live")
+
+# Speak the ack phrase if the agent has produced nothing after this long
+ACK_DELAY_SECONDS = 1.5
+# reply.text frames are capped at 4,096 bytes of text; stay clear of it
+MAX_TEXT_BYTES = 3500
+AGENT_FAILURE_PHRASE = "Sorry, I could not get an answer from the agent."
+
+
+class LiveSink:
+    """Transport callbacks. Subclass and override what the transport needs;
+    every method is awaited inline on the event loop, so keep them quick."""
+
+    async def on_audio(self, pcm: bytes) -> None:
+        """Agent audio: s16le mono at the session's output rate, continuous."""
+
+    async def on_activity(self) -> None:
+        """The caller is (probably) speaking — a turn is in progress."""
+
+    async def on_turn_committed(self, turn_id: str, text: str) -> None:
+        """The caller's turn is over; `text` is what they said."""
+
+    async def on_reply_started(self, reply_id: str) -> None:
+        """Fish started speaking this reply."""
+
+    async def on_reply_text(self, reply_id: str, text: str) -> None:
+        """The agent finished writing this reply; `text` is all of it."""
+
+    async def on_interrupted(self, reply_id: str, by: str) -> None:
+        """The reply was cut short ('caller', 'client' or 'replaced'):
+        drop any of its audio that has not been played yet."""
+
+    async def on_reply_done(self, reply_id: str, status: str, event: dict[str, Any]) -> None:
+        """Fish finished with this reply (completed, interrupted, failed...)."""
+
+
+@dataclass
+class _Reply:
+    reply_id: str
+    turn_text: str  # what the caller said
+    user_text: str  # what is sent to the agent (may carry an interruption note)
+    for_: str | None = None  # eager_id while speculative
+    eager_id: str | None = None
+    committed_at: float | None = None
+    first_token_at: float | None = None
+    started_at: float | None = None  # reply.started (first audio)
+    text: str = ""  # the agent's reply so far (without the ack phrase)
+    sent_any: bool = False
+    ack_sent: bool = False
+    task: asyncio.Task | None = None
+    approved: asyncio.Event = field(default_factory=asyncio.Event)
+
+
+class LiveConversation:
+    def __init__(
+        self,
+        config: Config,
+        http: aiohttp.ClientSession,
+        sink: LiveSink,
+        *,
+        input_rate: int = 16000,
+        output_rate: int | None = None,
+        playback_delay_ms: int = 0,
+        openclaw: OpenClawClient | None = None,
+    ):
+        self._cfg = config
+        self._sink = sink
+        self._openclaw = openclaw or OpenClawClient(config, http)
+        self.session = FishDuplexSession(
+            config,
+            http,
+            input_rate=input_rate,
+            output_rate=output_rate,
+            playback_delay_ms=playback_delay_ms,
+            interim=True,  # interim transcripts double as "caller is speaking"
+            eager=config.live3_eager,
+        )
+        self._reply: _Reply | None = None  # the committed turn's reply
+        self._spec: _Reply | None = None  # speculative reply for a turn.eager
+        self._interrupt_seen: set[str] = set()
+        self._heard_note = ""  # what the caller heard of a reply they cut off
+        self._turns = 0
+        self._closed = False
+
+    # -- lifecycle ------------------------------------------------------------
+
+    async def connect(self) -> None:
+        await self.session.connect()
+
+    def feed_audio(self, pcm: bytes) -> None:
+        self.session.feed_audio(pcm)
+
+    @property
+    def output_rate(self) -> int:
+        return self.session.output_rate
+
+    @property
+    def reply_active(self) -> bool:
+        """A reply is being written or spoken for the current turn."""
+        return self._reply is not None
+
+    async def run(self) -> None:
+        """Process session events until the session ends. Raises DuplexError
+        if the server ended it abnormally."""
+        try:
+            async for event in self.session.events():
+                await self._dispatch(event)
+        finally:
+            self._cancel_task(self._reply)
+            self._cancel_task(self._spec)
+
+    async def interrupt(self) -> None:
+        """Stop the current reply from our side (e.g. the wake word was said
+        again while the device was still speaking)."""
+        for reply in (self._reply, self._spec):
+            if reply is None:
+                continue
+            self._cancel_task(reply)
+            try:
+                await self.session.cancel_reply(reply.reply_id)
+            except DuplexError:
+                pass
+        self._spec = None
+
+    async def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._cancel_task(self._reply)
+        self._cancel_task(self._spec)
+        await self.session.close()
+        if self.session.session_id:
+            append_record(
+                live3_session_record(self.session.session_id, self.session.billed_seconds, self._turns)
+            )
+
+    @staticmethod
+    def _cancel_task(reply: _Reply | None) -> None:
+        if reply is not None and reply.task is not None and not reply.task.done():
+            reply.task.cancel()
+
+    # -- events -----------------------------------------------------------------
+
+    async def _dispatch(self, event: dict[str, Any]) -> None:
+        kind = event.get("type")
+        if kind == "audio":
+            data = event.get("data")
+            if data:
+                await self._sink.on_audio(data)
+        elif kind in ("turn.interim", "turn.speech_started"):
+            await self._sink.on_activity()
+        elif kind == "turn.eager":
+            await self._sink.on_activity()
+            if self._cfg.live3_eager:
+                await self._on_eager(event)
+        elif kind == "turn.resumed":
+            await self._sink.on_activity()
+            await self._on_resumed(event)
+        elif kind == "turn.committed":
+            await self._on_committed(event)
+        elif kind == "turn.dropped":
+            log.info("turn %s dropped (%s)", event.get("turn_id"), event.get("reason"))
+        elif kind == "reply.started":
+            reply = self._find(event.get("reply_id"))
+            if reply is not None and reply.started_at is None:
+                reply.started_at = time.perf_counter()
+            await self._sink.on_reply_started(str(event.get("reply_id")))
+        elif kind == "reply.interrupted":
+            await self._on_interrupted(event)
+        elif kind == "reply.done":
+            await self._on_done(event)
+        elif kind == "session.ending":
+            log.warning("Live 3 session reaches its time limit in %ss", event.get("in_s"))
+        elif kind == "error":
+            message = f"Fish Duplex error {event.get('code')}: {event.get('message')}"
+            if event.get("recoverable", True):
+                log.warning(message)
+            else:
+                raise DuplexError(message, code=str(event.get("code", "")))
+        else:
+            log.debug("duplex event %s", kind)
+
+    def _find(self, reply_id: Any) -> _Reply | None:
+        for reply in (self._reply, self._spec):
+            if reply is not None and reply.reply_id == reply_id:
+                return reply
+        return None
+
+    async def _on_eager(self, event: dict[str, Any]) -> None:
+        text = (event.get("text") or "").strip()
+        eager_id = event.get("eager_id")
+        if not text or not eager_id:
+            return
+        await self._drop_speculation()
+        self._spec = self._start_reply(
+            reply_id=f"r-{eager_id}", turn_text=text, for_=str(eager_id), eager_id=str(eager_id)
+        )
+
+    async def _on_resumed(self, event: dict[str, Any]) -> None:
+        if self._spec is not None and self._spec.eager_id == event.get("eager_id"):
+            log.info("caller kept talking; dropping the speculative reply")
+            await self._drop_speculation()
+
+    async def _drop_speculation(self) -> None:
+        spec, self._spec = self._spec, None
+        if spec is None:
+            return
+        self._cancel_task(spec)
+        try:
+            await self.session.cancel_reply(spec.reply_id)
+        except DuplexError:
+            pass
+
+    async def _on_committed(self, event: dict[str, Any]) -> None:
+        turn_id = str(event.get("turn_id"))
+        text = (event.get("text") or "").strip()
+        if event.get("kind", "turn") != "turn":
+            log.info("turn %s is an aside, not answering: %r", turn_id, text)
+            return
+        if not text:
+            log.info("turn %s committed without text; ignoring", turn_id)
+            return
+        log.info("caller: %r", text)
+        self._turns += 1
+
+        approved = event.get("approved_eager_id")
+        if self._spec is not None and approved and self._spec.eager_id == approved:
+            # Fish releases the reply we were already preparing
+            self._cancel_task(self._reply)
+            self._reply, self._spec = self._spec, None
+            self._reply.turn_text = text
+            self._reply.committed_at = time.perf_counter()
+            self._reply.approved.set()
+        else:
+            await self._drop_speculation()
+            # A new reply_id pre-empts whatever Fish is still speaking
+            self._cancel_task(self._reply)
+            self._reply = self._start_reply(reply_id=f"r-{turn_id}", turn_text=text)
+            self._reply.committed_at = time.perf_counter()
+            self._reply.approved.set()
+        await self._sink.on_turn_committed(turn_id, text)
+
+    def _start_reply(
+        self, *, reply_id: str, turn_text: str, for_: str | None = None, eager_id: str | None = None
+    ) -> _Reply:
+        user_text = turn_text
+        if self._heard_note and eager_id is None:
+            # OpenClaw keeps its own history, which holds the whole previous
+            # reply even though the caller cut it off part-way.
+            user_text = (
+                "[Voice context: the user interrupted your previous spoken reply. "
+                f'They heard only this much of it: "{self._heard_note}"]\n{turn_text}'
+            )
+            self._heard_note = ""
+        reply = _Reply(reply_id=reply_id, turn_text=turn_text, user_text=user_text, for_=for_, eager_id=eager_id)
+        reply.task = asyncio.create_task(self._stream_reply(reply))
+        return reply
+
+    def _system_suffix(self) -> str:
+        """Fish's spoken-text rules for this session, phrased for the agent."""
+        rules = self.session.text_rules
+        parts: list[str] = []
+        if rules.get("numbers") == "spoken":
+            parts.append("Spell numbers out as spoken words.")
+        avoid = [str(item).replace("_", " ") for item in rules.get("avoid") or []]
+        if avoid:
+            parts.append(f"Do not use these in your reply: {', '.join(avoid)}.")
+        return " ".join(parts)
+
+    async def _send_text(self, reply: _Reply, text: str, *, flush: bool = False, last: bool = False) -> None:
+        for_ = reply.for_ if not reply.sent_any else None  # first frame only
+        reply.sent_any = True
+        await self.session.reply_text(reply.reply_id, text, for_=for_, flush=flush, last=last)
+
+    async def _ack_later(self, reply: _Reply) -> None:
+        """Cover a slow agent with the ack phrase — only once the turn is
+        confirmed, and only if the agent still has not said anything."""
+        await reply.approved.wait()
+        await asyncio.sleep(ACK_DELAY_SECONDS)
+        if reply.first_token_at is None and not reply.ack_sent:
+            reply.ack_sent = True
+            log.info("agent still thinking; speaking the ack phrase")
+            await self._send_text(reply, self._cfg.bridge_ack_phrase.strip() + " ", flush=True)
+
+    async def _stream_reply(self, reply: _Reply) -> None:
+        ack_task = None
+        if self._cfg.bridge_ack_phrase.strip():
+            ack_task = asyncio.create_task(self._ack_later(reply))
+        try:
+            async for delta in self._openclaw.chat_stream(reply.user_text, self._system_suffix()):
+                if reply.first_token_at is None:
+                    reply.first_token_at = time.perf_counter()
+                reply.text += delta
+                for piece in split_utf8(delta, MAX_TEXT_BYTES):
+                    await self._send_text(reply, piece)
+            if not reply.text.strip():
+                raise RuntimeError("OpenClaw returned an empty reply")
+            await self._send_text(reply, "", last=True)
+            await self._sink.on_reply_text(reply.reply_id, reply.text)
+        except asyncio.CancelledError:
+            raise
+        except DuplexError as exc:
+            log.warning("could not send reply text: %s", exc)
+        except Exception:  # noqa: BLE001 — the agent failed; say so rather than go silent
+            log.exception("OpenClaw request failed")
+            try:
+                await self._send_text(reply, " " + AGENT_FAILURE_PHRASE, last=True)
+            except DuplexError:
+                pass
+        finally:
+            if ack_task is not None:
+                ack_task.cancel()
+
+    async def _on_interrupted(self, event: dict[str, Any]) -> None:
+        reply_id = str(event.get("reply_id"))
+        by = str(event.get("by") or "caller")
+        reply = self._find(reply_id)
+        if reply is not None and by != "replaced":
+            self._cancel_task(reply)  # stop paying the agent for words nobody will hear
+        if reply_id in self._interrupt_seen:
+            return  # the second (final) notice for the same cut
+        self._interrupt_seen.add(reply_id)
+        log.info("reply %s interrupted by %s", reply_id, by)
+        await self._sink.on_interrupted(reply_id, by)
+
+    async def _on_done(self, event: dict[str, Any]) -> None:
+        reply_id = str(event.get("reply_id"))
+        status = str(event.get("status") or "")
+        heard = event.get("heard_text") or ""
+        now = time.perf_counter()
+        reply = self._find(reply_id)
+        if reply is not None:
+            self._cancel_task(reply)
+            if reply is self._reply:
+                self._reply = None
+            else:
+                self._spec = None
+            if status in ("interrupted", "partial") and event.get("by") == "caller" and heard:
+                self._heard_note = heard
+            if reply.committed_at is not None:
+                self._record_turn(reply, status, now)
+        log.info("reply %s %s (heard %d chars)", reply_id, status, len(heard))
+        await self._sink.on_reply_done(reply_id, status, event)
+
+    def _record_turn(self, reply: _Reply, status: str, done_at: float) -> None:
+        metrics = TurnMetrics(
+            phase="live3",
+            stt_provider=LIVE3_PROVIDER,
+            tts_provider=LIVE3_PROVIDER,
+            transcript=reply.turn_text,
+            reply_chars=len(reply.text),
+        )
+        started = reply.started_at or done_at
+        metrics.stages["commit to first audio"] = max(0.0, started - reply.committed_at)
+        metrics.stages["speaking"] = max(0.0, done_at - started)
+        metrics.extra["reply_status"] = status
+        metrics.extra["ack_spoken"] = reply.ack_sent
+        if reply.first_token_at is not None:
+            metrics.extra["agent_first_token_seconds"] = round(
+                max(0.0, reply.first_token_at - reply.committed_at), 4
+            )
+        append_metrics(metrics)

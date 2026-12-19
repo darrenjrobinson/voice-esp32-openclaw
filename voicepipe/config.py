@@ -8,6 +8,8 @@ from dataclasses import dataclass, field
 from dotenv import load_dotenv
 
 VALID_SAMPLE_RATES = {8000, 16000, 22050, 24000, 44100, 48000}
+# Languages the Fish Audio Duplex API (Live 3) accepts in session.start
+LIVE3_LANGUAGES = ("en", "zh", "ja", "es", "pt", "fr", "de", "ko")
 
 
 @dataclass
@@ -45,6 +47,24 @@ class Config:
     # PCM rate requested from the FishAudio API. Audio is resampled to the
     # requested rate automatically.
     fishaudio_output_rate: int = 44100
+    # Voice mode — "pipeline" (STT -> OpenClaw -> TTS, the default) or "live3"
+    # (Fish Audio Live 3 over the Duplex API: Fish does turn detection,
+    # transcription and speech; OpenClaw still writes the replies)
+    voice_mode: str = "pipeline"
+    # Live 3 voice reference_id; falls back to fishaudio_voice_id, and empty
+    # means the Fish service default voice
+    fishaudio_live_voice_id: str = ""
+    live3_language: str = "en"
+    # Start OpenClaw on Fish's predicted end of turn (turn.eager) instead of
+    # the confirmed one. Off by default: a speculative agent request that is
+    # later cancelled may already have run a tool or written session history.
+    live3_eager: bool = False
+    # Re-open the device mic after each reply so follow-ups need no wake word
+    live3_followup: bool = True
+    # Seconds of listening without any speech before the conversation ends
+    live3_followup_seconds: float = 8.0
+    live3_noise_cancellation: bool = True
+    live3_own_speech: str = "quiet"  # "quiet" | "natural" (breaths, fillers)
     tts_sample_rate: int = 24000
     wyoming_host: str = "127.0.0.1"
     wyoming_port: int = 10300
@@ -81,19 +101,26 @@ def load_config(require_xai_key: bool = True) -> Config:
         if value not in ("xai", "elevenlabs", "fishaudio"):
             raise SystemExit(f"{var}={value!r} invalid; use 'xai', 'elevenlabs', or 'fishaudio'")
 
+    voice_mode = os.environ.get("VOICE_MODE", "pipeline").strip().lower() or "pipeline"
+    if voice_mode not in ("pipeline", "live3"):
+        raise SystemExit(f"VOICE_MODE={voice_mode!r} invalid; use 'pipeline' or 'live3'")
+    # Live 3 replaces both STT and TTS, so the per-provider key checks below
+    # only apply to the classic pipeline.
+    require_provider_keys = require_xai_key and voice_mode == "pipeline"
+
     xai_api_key = os.environ.get("XAI_API_KEY", "").strip()
-    if require_xai_key and "xai" in (stt_provider, tts_provider) and not xai_api_key:
+    if require_provider_keys and "xai" in (stt_provider, tts_provider) and not xai_api_key:
         raise SystemExit(
             "XAI_API_KEY is not set. Copy .env.example to .env and fill it in."
         )
 
     elevenlabs_api_key = os.environ.get("ELEVENLABS_API_KEY", "").strip()
     elevenlabs_voice_id = os.environ.get("ELEVENLABS_VOICE_ID", "").strip()
-    if require_xai_key and "elevenlabs" in (stt_provider, tts_provider) and not elevenlabs_api_key:
+    if require_provider_keys and "elevenlabs" in (stt_provider, tts_provider) and not elevenlabs_api_key:
         raise SystemExit(
             "ELEVENLABS_API_KEY is not set but an 'elevenlabs' provider is selected."
         )
-    if require_xai_key and tts_provider == "elevenlabs" and not elevenlabs_voice_id:
+    if require_provider_keys and tts_provider == "elevenlabs" and not elevenlabs_voice_id:
         raise SystemExit(
             "ELEVENLABS_VOICE_ID is not set (TTS_PROVIDER=elevenlabs). "
             "Run `python scripts/elevenlabs_voices.py` to list your voices."
@@ -108,11 +135,11 @@ def load_config(require_xai_key: bool = True) -> Config:
 
     fishaudio_api_key = os.environ.get("FISHAUDIO_API_KEY", "").strip()
     fishaudio_voice_id = os.environ.get("FISHAUDIO_VOICE_ID", "").strip()
-    if require_xai_key and "fishaudio" in (stt_provider, tts_provider) and not fishaudio_api_key:
+    if require_provider_keys and "fishaudio" in (stt_provider, tts_provider) and not fishaudio_api_key:
         raise SystemExit(
             "FISHAUDIO_API_KEY is not set but a 'fishaudio' provider is selected."
         )
-    if require_xai_key and tts_provider == "fishaudio" and not fishaudio_voice_id:
+    if require_provider_keys and tts_provider == "fishaudio" and not fishaudio_voice_id:
         raise SystemExit(
             "FISHAUDIO_VOICE_ID is not set (TTS_PROVIDER=fishaudio). "
             "Run `python scripts/fishaudio_voices.py` to list your voices."
@@ -124,6 +151,24 @@ def load_config(require_xai_key: bool = True) -> Config:
             f"FISHAUDIO_OUTPUT_RATE={fishaudio_output_rate} invalid; "
             f"must be one of {sorted(VALID_SAMPLE_RATES)}"
         )
+
+    if require_xai_key and voice_mode == "live3" and not fishaudio_api_key:
+        raise SystemExit("FISHAUDIO_API_KEY is not set (VOICE_MODE=live3).")
+
+    xai_tts_language = os.environ.get("XAI_TTS_LANGUAGE", Config.xai_tts_language)
+    live3_language = os.environ.get("LIVE3_LANGUAGE", "").strip().lower()
+    if not live3_language:
+        # Follow the shared language setting when Live 3 supports it
+        live3_language = xai_tts_language if xai_tts_language in LIVE3_LANGUAGES else "en"
+    if live3_language not in LIVE3_LANGUAGES:
+        raise SystemExit(
+            f"LIVE3_LANGUAGE={live3_language!r} invalid; must be one of {list(LIVE3_LANGUAGES)}"
+        )
+    live3_own_speech = (
+        os.environ.get("LIVE3_OWN_SPEECH", "").strip().lower() or Config.live3_own_speech
+    )
+    if live3_own_speech not in ("quiet", "natural"):
+        raise SystemExit(f"LIVE3_OWN_SPEECH={live3_own_speech!r} invalid; use 'quiet' or 'natural'")
 
     tts_sample_rate = int(os.environ.get("TTS_SAMPLE_RATE", "24000"))
     if tts_sample_rate not in VALID_SAMPLE_RATES:
@@ -147,7 +192,7 @@ def load_config(require_xai_key: bool = True) -> Config:
         ),
         openclaw_system_prompt=os.environ.get("OPENCLAW_SYSTEM_PROMPT", Config.openclaw_system_prompt),
         xai_voice=os.environ.get("XAI_VOICE", Config.xai_voice),
-        xai_tts_language=os.environ.get("XAI_TTS_LANGUAGE", Config.xai_tts_language),
+        xai_tts_language=xai_tts_language,
         stt_provider=stt_provider,
         tts_provider=tts_provider,
         elevenlabs_api_key=elevenlabs_api_key,
@@ -159,6 +204,20 @@ def load_config(require_xai_key: bool = True) -> Config:
         fishaudio_voice_id=fishaudio_voice_id,
         fishaudio_tts_model=os.environ.get("FISHAUDIO_TTS_MODEL", Config.fishaudio_tts_model),
         fishaudio_output_rate=fishaudio_output_rate,
+        voice_mode=voice_mode,
+        fishaudio_live_voice_id=(
+            os.environ.get("FISHAUDIO_LIVE_VOICE_ID", "").strip() or fishaudio_voice_id
+        ),
+        live3_language=live3_language,
+        live3_eager=os.environ.get("LIVE3_EAGER", "false").strip().lower() == "true",
+        live3_followup=os.environ.get("LIVE3_FOLLOWUP", "true").strip().lower() != "false",
+        live3_followup_seconds=float(
+            os.environ.get("LIVE3_FOLLOWUP_SECONDS", "").strip() or Config.live3_followup_seconds
+        ),
+        live3_noise_cancellation=(
+            os.environ.get("LIVE3_NOISE_CANCELLATION", "true").strip().lower() != "false"
+        ),
+        live3_own_speech=live3_own_speech,
         tts_sample_rate=tts_sample_rate,
         wyoming_host=os.environ.get("WYOMING_HOST", Config.wyoming_host),
         wyoming_port=int(os.environ.get("WYOMING_PORT", str(Config.wyoming_port))),
