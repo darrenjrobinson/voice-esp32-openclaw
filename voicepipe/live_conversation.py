@@ -12,6 +12,8 @@ Per turn:
   audio frames           -> sink.on_audio (continuous, silence included)
   reply.interrupted      -> the caller talked over the reply: stop the agent
                             request, tell the sink to drop queued audio
+  reply.progress         -> how much of the text has been voiced, and where
+                            in the audio stream (for transports that play late)
   reply.done             -> metrics; remember what was actually heard
 
 If the agent is slow to produce its first words (tool work), the configured
@@ -40,6 +42,10 @@ ACK_DELAY_SECONDS = 1.5
 # reply.text frames are capped at 4,096 bytes of text; stay clear of it
 MAX_TEXT_BYTES = 3500
 AGENT_FAILURE_PHRASE = "Sorry, I could not get an answer from the agent."
+# A reply.progress event reports text that was voiced about this long before
+# the event arrived (measured against the audio stream: 0.4-0.5 s). Allowing
+# for a little less than that keeps "what was heard" on the cautious side.
+PROGRESS_LAG_SECONDS = 0.4
 
 
 class LiveSink:
@@ -84,6 +90,12 @@ class _Reply:
     first_token_at: float | None = None
     started_at: float | None = None  # reply.started (first audio)
     text: str = ""  # the agent's reply so far (without the ack phrase)
+    spoken: str = ""  # everything submitted to Fish for this reply, ack phrase included
+    # Where the voicing of `spoken` had got to: (position in the output audio
+    # stream, in bytes; characters voiced by then). From reply.progress/done.
+    marks: list[tuple[int, int]] = field(default_factory=list)
+    final_chars: int | None = None  # Fish completed the reply: characters voiced in all
+    cut_noted: bool = False  # the transport has said how much of it was really played
     sent_any: bool = False
     ack_sent: bool = False
     task: asyncio.Task | None = None
@@ -116,6 +128,10 @@ class LiveConversation:
         )
         self._reply: _Reply | None = None  # the committed turn's reply
         self._spec: _Reply | None = None  # speculative reply for a turn.eager
+        # The last reply Fish finished with, kept until the next turn commits:
+        # a transport that plays late may still cut its playback short.
+        self._last: _Reply | None = None
+        self._out_bytes = 0  # output audio received so far
         self._interrupt_seen: set[str] = set()
         # What the caller heard of a reply they cut off, to pass on with the
         # next turn. None = nothing to pass on; "" = they cut it off before
@@ -142,6 +158,13 @@ class LiveConversation:
         return self.session.ready
 
     @property
+    def output_position(self) -> int:
+        """Bytes of output audio received so far. The audio is one continuous
+        stream from the start of the session, so this is a position in it;
+        every on_audio call advances it by the length of its data."""
+        return self._out_bytes
+
+    @property
     def reply_active(self) -> bool:
         """A reply is being written or spoken for the current turn."""
         return self._reply is not None
@@ -156,9 +179,20 @@ class LiveConversation:
             self._cancel_task(self._reply)
             self._cancel_task(self._spec)
 
-    async def interrupt(self) -> None:
+    async def interrupt(self, *, played_to: int | None = None) -> None:
         """Stop the current reply from our side (e.g. the wake word was said
-        again while the device was still speaking)."""
+        again while the device was still speaking).
+
+        played_to: for a transport that plays audio later than it arrives
+        (the ESP32 bridge plays a whole piece at a time): the position in the
+        output stream, as counted by `output_position`, up to which the caller
+        really heard the audio. The agent is then told how much of its reply
+        that was — also when Fish finished streaming the reply long ago, and
+        instead of Fish's own figure, which is about what it has streamed.
+        Leave it out when audio is played as it arrives: Fish's figure is
+        right then, and a reply it has completed was heard in full."""
+        if played_to is not None:
+            self._note_playback_cut(self._reply or self._last, played_to)
         for reply in (self._reply, self._spec):
             if reply is None:
                 continue
@@ -181,6 +215,21 @@ class LiveConversation:
                 live3_session_record(self.session.session_id, self.session.billed_seconds, self._turns)
             )
 
+    def _note_playback_cut(self, reply: _Reply | None, played_to: int) -> None:
+        if reply is None or reply.committed_at is None or not reply.text.strip():
+            return  # the agent wrote nothing that could have been half-heard
+        chars = max((c for position, c in reply.marks if position <= played_to), default=0)
+        if reply.final_chars is not None and chars >= reply.final_chars:
+            return  # the whole reply had been played after all
+        reply.cut_noted = True  # reply.done, if still to come, must not overrule this
+        self._heard_note = self._heard_of_reply(reply, reply.spoken[:chars])
+        log.info(
+            "reply %s cut by the transport after %d of %d chars", reply.reply_id, chars, len(reply.spoken)
+        )
+
+    def _lag_bytes(self) -> int:
+        return int(PROGRESS_LAG_SECONDS * self.session.output_rate) * 2
+
     @staticmethod
     def _cancel_task(reply: _Reply | None) -> None:
         if reply is not None and reply.task is not None and not reply.task.done():
@@ -193,6 +242,7 @@ class LiveConversation:
         if kind == "audio":
             data = event.get("data")
             if data:
+                self._out_bytes += len(data)
                 await self._sink.on_audio(data)
         elif kind in ("turn.interim", "turn.speech_started"):
             await self._sink.on_activity()
@@ -212,6 +262,11 @@ class LiveConversation:
             if reply is not None and reply.started_at is None:
                 reply.started_at = time.perf_counter()
             await self._sink.on_reply_started(str(event.get("reply_id")))
+        elif kind == "reply.progress":
+            reply = self._find(event.get("reply_id"))
+            chars = event.get("spoken_chars")
+            if reply is not None and isinstance(chars, int):
+                reply.marks.append((self._out_bytes - self._lag_bytes(), chars))
         elif kind == "reply.interrupted":
             await self._on_interrupted(event)
         elif kind == "reply.done":
@@ -320,6 +375,7 @@ class LiveConversation:
         # is delivered. Only a committed turn consumes it: a speculation that
         # is dropped leaves it queued for the next attempt.
         self._heard_note = None
+        self._last = None  # the previous reply is history now, whatever became of it
         reply = self._reply
         await self._sink.on_turn_committed(turn_id, text)
         # Released only now, so the sink always hears of the turn before it
@@ -361,6 +417,7 @@ class LiveConversation:
     async def _send_text(self, reply: _Reply, text: str, *, flush: bool = False, last: bool = False) -> None:
         for_ = reply.for_ if not reply.sent_any else None  # first frame only
         reply.sent_any = True
+        reply.spoken += text
         await self.session.reply_text(reply.reply_id, text, for_=for_, flush=flush, last=last)
 
     async def _ack_later(self, reply: _Reply) -> None:
@@ -429,9 +486,22 @@ class LiveConversation:
             self._cancel_task(reply)
             if reply is self._reply:
                 self._reply = None
+                self._last = reply
             else:
                 self._spec = None
-            if (
+            # The receipt is the last and exact progress mark: this much text
+            # was voiced, and the reply's audio ended at audio_end_ms.
+            heard_chars = event.get("heard_chars")
+            if not isinstance(heard_chars, int):
+                heard_chars = len(heard)
+            end_ms = event.get("audio_end_ms")
+            end = int(end_ms * self.session.output_rate / 1000) * 2 if isinstance(end_ms, int) else self._out_bytes
+            reply.marks.append((end, heard_chars))
+            if status == "completed":
+                reply.final_chars = heard_chars
+            if reply.cut_noted:
+                pass  # the transport already said how much was really played
+            elif (
                 status in ("interrupted", "partial")
                 # "caller": they talked over it. "client": we cancelled it for
                 # them (interrupt(), e.g. the wake word said again). Either

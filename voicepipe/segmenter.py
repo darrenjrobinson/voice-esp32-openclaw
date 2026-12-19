@@ -44,6 +44,9 @@ class SpeechSegmenter:
         self._carry = b""  # partial window awaiting more bytes
         self._windows: list[bytes] = []  # current segment so far (starts on speech)
         self._levels: list[float] = []  # mean |amplitude| per window
+        self._ends: list[int] = []  # where each kept window ends in the fed stream
+        self._position = 0  # bytes of the fed stream consumed so far
+        self._popped_position = 0
         self._cut: int | None = None  # window index of the latest usable pause
         self._silent_run = 0  # consecutive silent windows at the stream head
         self._finished = False
@@ -58,32 +61,38 @@ class SpeechSegmenter:
         self._carry = data[usable:]
         for offset in range(0, usable, self._window_bytes):
             window = data[offset : offset + self._window_bytes]
+            self._position += self._window_bytes
             level = float(np.abs(np.frombuffer(window, dtype=np.int16).astype(np.int32)).mean())
             if level >= self._silence_level:
                 self._silent_run = 0
-                self._windows.append(window)
-                self._levels.append(level)
+                self._keep(window, level)
                 continue
             self._silent_run += 1
             if not self._windows:
                 continue  # leading silence: nothing to play yet
             if self._silent_run <= self._gap_windows:
                 # Keep the pause itself (up to one gap) so speech keeps its rhythm
-                self._windows.append(window)
-                self._levels.append(level)
+                self._keep(window, level)
                 if self._silent_run == self._gap_windows:
                     # Cut in the middle of the pause: half stays as this
                     # segment's tail, half is dropped as the next one's lead-in
                     self._cut = len(self._windows) - self._gap_windows // 2
+
+    def _keep(self, window: bytes, level: float) -> None:
+        self._windows.append(window)
+        self._levels.append(level)
+        self._ends.append(self._position)
 
     def finish(self) -> None:
         """No more speech belongs to this stretch: release what is left."""
         self._finished = True
 
     def reset(self) -> None:
+        self._position += len(self._carry)  # discarded, but still part of the stream
         self._carry = b""
         self._windows.clear()
         self._levels.clear()
+        self._ends.clear()
         self._cut = None
         self._silent_run = 0
         self._finished = False
@@ -93,6 +102,14 @@ class SpeechSegmenter:
     @property
     def buffered_seconds(self) -> float:
         return len(self._windows) * self._window_seconds
+
+    @property
+    def popped_position(self) -> int:
+        """How far into the fed stream the segments handed out so far reach:
+        the byte offset just after the last segment pop() returned (0 before
+        the first). Lets a player relate "this segment has been played" to a
+        position in the original stream."""
+        return self._popped_position
 
     @property
     def trailing_silence_seconds(self) -> float:
@@ -113,6 +130,7 @@ class SpeechSegmenter:
             if self._finished:
                 self._windows.clear()
                 self._levels.clear()
+                self._ends.clear()
                 self._cut = None
             return None
 
@@ -138,6 +156,8 @@ class SpeechSegmenter:
 
     def _take(self, count: int) -> bytes:
         segment = b"".join(self._windows[:count])
+        if count:
+            self._popped_position = self._ends[count - 1]
         rest_windows = self._windows[count:]
         rest_levels = self._levels[count:]
         # The remainder must start on speech, like any other segment
@@ -146,5 +166,6 @@ class SpeechSegmenter:
             skip += 1
         self._windows = rest_windows[skip:]
         self._levels = rest_levels[skip:]
+        self._ends = self._ends[count + skip :]
         self._cut = None
         return segment

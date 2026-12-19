@@ -22,7 +22,10 @@ Per conversation (wake word is on-device):
   ...until nobody speaks for LIVE3_FOLLOWUP_SECONDS, then the session closes.
 
 Saying the wake word between two pieces of a reply cuts the reply short and
-starts listening — the only form of barge-in this firmware allows.
+starts listening — the only form of barge-in this firmware allows. The device
+plays seconds behind what Fish has streamed (Fish has often finished the
+whole reply by then), so the bridge keeps track of how far playback really
+got and the agent is told how much of its reply was heard.
 
 This class is a collaborator of VoiceBridge and deliberately reuses its
 device plumbing (`_event`, `_publish_pcm`, `_play_and_wait`, ...), so every
@@ -80,6 +83,12 @@ class Live3DeviceMode(LiveSink):
         self._collecting = False  # reply audio is being cut and played
         self._finishing = False  # reply.done seen; waiting for its last audio
         self._done_at = 0.0
+        # Playback progress, as positions in the session's output audio stream
+        # (LiveConversation.output_position):
+        self._played_to = 0  # the device has finished playing up to here
+        # The piece being announced right now: (where it ends, when the
+        # announcement was issued, how long it runs)
+        self._in_flight: tuple[int, float, float] | None = None
         self._restarted = asyncio.Event()  # the device started a pipeline
 
     # -- device callbacks (called by VoiceBridge) ---------------------------------
@@ -215,7 +224,28 @@ class Live3DeviceMode(LiveSink):
                 log.debug("could not close the device run", exc_info=True)
         await conv.close()
 
+    def _played_position(self) -> int:
+        """How far into Fish's output stream the device has really played."""
+        conv, segmenter = self._conv, self._segmenter
+        if conv is None or segmenter is None:
+            return 0
+        played = self._played_to
+        if self._in_flight is not None:
+            end, issued_at, seconds = self._in_flight
+            # The wake word is only heard between announcements, so the piece
+            # in flight has either finished (and the bridge has not noticed
+            # yet) or not begun. It can only have finished if its running
+            # time has passed.
+            if asyncio.get_running_loop().time() - issued_at < seconds:
+                return played
+            played = end
+        if not segmenter.has_speech:
+            return conv.output_position  # no speech is waiting: all of it so far was played
+        return played
+
     async def _stop_reply(self) -> None:
+        played_to = self._played_position()
+        self._in_flight = None
         self._collecting = False
         self._finishing = False
         player, self._player = self._player, None
@@ -224,7 +254,10 @@ class Live3DeviceMode(LiveSink):
         if self._segmenter is not None:
             self._segmenter.reset()
         if self._conv is not None:
-            await self._conv.interrupt()
+            # With the playback position: Fish's own idea of what was heard is
+            # what it has streamed, which the device may be far behind — and
+            # Fish may have finished the reply altogether.
+            await self._conv.interrupt(played_to=played_to)
 
     # -- LiveSink: events from the conversation ---------------------------------------
 
@@ -254,10 +287,13 @@ class Live3DeviceMode(LiveSink):
         # the device could not have played it with its mic open.
         if self._player is not None and not self._player.done():
             self._player.cancel()
-        self._segmenter = SpeechSegmenter(conv.output_rate)
+        segmenter = self._segmenter = SpeechSegmenter(conv.output_rate)
         self._collecting = True
         self._finishing = False
-        self._player = asyncio.create_task(self._play_reply(conv))
+        # The segmenter is fed from here on, so its positions count from here
+        base = self._played_to = conv.output_position
+        self._in_flight = None
+        self._player = asyncio.create_task(self._play_reply(conv, segmenter, base))
 
     async def on_audio(self, pcm: bytes) -> None:
         if not self._collecting or self._segmenter is None:
@@ -282,11 +318,11 @@ class Live3DeviceMode(LiveSink):
 
     # -- playback ---------------------------------------------------------------------
 
-    async def _play_reply(self, conv: LiveConversation) -> None:
+    async def _play_reply(self, conv: LiveConversation, segmenter: SpeechSegmenter, base: int) -> None:
         """Play the reply as it arrives: pop each finished piece of speech and
-        announce it. While one piece plays, the next accumulates."""
+        announce it. While one piece plays, the next accumulates. `base` is
+        the output-stream position the segmenter started at."""
         bridge = self._bridge
-        segmenter = self._segmenter
         loop = asyncio.get_running_loop()
         count = 0
         try:
@@ -302,11 +338,15 @@ class Live3DeviceMode(LiveSink):
                     await asyncio.sleep(0.05)
                     continue
                 count += 1
+                end = base + segmenter.popped_position
                 pcm = PcmAudio(pcm=segment, rate=conv.output_rate, width=2, channels=1)
                 if pcm.rate != bridge._tts_rate:
                     pcm = resample_pcm(pcm, bridge._tts_rate)
                 url, seconds = bridge._publish_pcm(normalize_pcm(pcm, max_gain=MAX_GAIN))
+                self._in_flight = (end, loop.time(), seconds)
                 await bridge._play_and_wait(url, seconds, label=f"live3 segment {count}")
+                self._in_flight = None
+                self._played_to = end
             self._collecting = False
             self._finishing = False
             if count:

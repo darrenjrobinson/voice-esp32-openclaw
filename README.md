@@ -148,7 +148,7 @@ FISHAUDIO_API_KEY=…          # scoped keys need the realtime:write scope
 What changes compared with the classic pipeline:
 
 - **Turn detection is Live 3's**, not the `VAD_*` energy gate — no threshold to tune for a quiet mic, and a pause mid-sentence does not cut you off.
-- **Follow-up turns need no wake word.** After each reply the device listens again; if nothing is said for `LIVE3_FOLLOWUP_SECONDS` the conversation ends and the device goes back to waiting for the wake word. Saying the wake word between two parts of a long reply cuts the reply short.
+- **Follow-up turns need no wake word.** After each reply the device listens again; if nothing is said for `LIVE3_FOLLOWUP_SECONDS` the conversation ends and the device goes back to waiting for the wake word. Saying the wake word between two parts of a long reply cuts the reply short. The agent is then told how much of its reply the device had actually played.
 - **The reply is streamed.** OpenClaw's text goes to Live 3 as it is written, and the speech comes back as one continuous stream that the bridge cuts at natural pauses and plays piece by piece (the device can only play complete files).
 - **The ack phrase is spoken by Live 3**, and only when the agent has produced nothing after 1.5 s, instead of on every turn.
 - `STT_PROVIDER`, `TTS_PROVIDER` and the `VAD_*` settings are ignored in this mode.
