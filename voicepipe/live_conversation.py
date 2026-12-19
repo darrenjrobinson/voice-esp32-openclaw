@@ -59,7 +59,8 @@ class LiveSink:
         """Fish started speaking this reply."""
 
     async def on_reply_text(self, reply_id: str, text: str) -> None:
-        """The agent finished writing this reply; `text` is all of it."""
+        """The agent finished writing this reply; `text` is all of it. Only
+        called for a reply whose turn has committed, after on_turn_committed."""
 
     async def on_interrupted(self, reply_id: str, by: str) -> None:
         """The reply was cut short ('caller', 'client' or 'replaced'):
@@ -309,19 +310,21 @@ class LiveConversation:
                 # already resolved; the Duplex guide says to omit it and send
                 # the reply normally.
                 self._reply.for_ = None
-            self._reply.approved.set()
         else:
             await self._drop_speculation()
             # A new reply_id pre-empts whatever Fish is still speaking
             self._cancel_task(self._reply)
             self._reply = self._start_reply(reply_id=f"r-{turn_id}", turn_text=text)
             self._reply.committed_at = time.perf_counter()
-            self._reply.approved.set()
         # Either way the request answering this turn carried the note, so it
         # is delivered. Only a committed turn consumes it: a speculation that
         # is dropped leaves it queued for the next attempt.
         self._heard_note = None
+        reply = self._reply
         await self._sink.on_turn_committed(turn_id, text)
+        # Released only now, so the sink always hears of the turn before it
+        # hears of the reply to it (on_reply_text waits for this).
+        reply.approved.set()
 
     def _start_reply(
         self, *, reply_id: str, turn_text: str, for_: str | None = None, eager_id: str | None = None
@@ -384,6 +387,11 @@ class LiveConversation:
             if not reply.text.strip():
                 raise RuntimeError("OpenClaw returned an empty reply")
             await self._send_text(reply, "", last=True)
+            # A fast agent can finish while the reply is still speculative.
+            # Fish holds the text until the turn commits; the transport must
+            # not hear of it before then either, because a reply dropped on
+            # turn.resumed cannot be taken back. Dropping it cancels this task.
+            await reply.approved.wait()
             await self._sink.on_reply_text(reply.reply_id, reply.text)
         except asyncio.CancelledError:
             raise
