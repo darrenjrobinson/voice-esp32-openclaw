@@ -116,7 +116,8 @@ class LiveConversation:
         self._spec: _Reply | None = None  # speculative reply for a turn.eager
         self._interrupt_seen: set[str] = set()
         # What the caller heard of a reply they cut off, to pass on with the
-        # next turn. None = nothing to pass on.
+        # next turn. None = nothing to pass on; "" = they cut it off before
+        # hearing any of it, which the agent needs to know just as much.
         self._heard_note: str | None = None
         self._turns = 0
         self._closed = False
@@ -310,13 +311,14 @@ class LiveConversation:
     ) -> _Reply:
         user_text = turn_text
         note = self._heard_note
-        if note:
+        if note is not None:
             # OpenClaw keeps its own history, which holds the whole previous
             # reply even though the caller cut it off part-way. Speculative
             # requests carry this too; _on_committed decides when it is spent.
+            heard = f'They heard only this much of it: "{note}"' if note else "They heard none of it."
             user_text = (
                 "[Voice context: the user interrupted your previous spoken reply. "
-                f'They heard only this much of it: "{note}"]\n{turn_text}'
+                f"{heard}]\n{turn_text}"
             )
         reply = _Reply(
             reply_id=reply_id, turn_text=turn_text, user_text=user_text,
@@ -404,12 +406,33 @@ class LiveConversation:
                 self._reply = None
             else:
                 self._spec = None
-            if status in ("interrupted", "partial") and event.get("by") == "caller" and heard:
-                self._heard_note = heard
+            if (
+                status in ("interrupted", "partial")
+                and event.get("by") == "caller"
+                and reply.committed_at is not None
+                and reply.text.strip()
+            ):
+                # The agent wrote a reply the caller did not hear in full, and
+                # its own history still holds all of it. An empty heard_text
+                # is the extreme case, not a reason to say nothing. (If the
+                # agent had written nothing yet there is nothing to correct.)
+                self._heard_note = self._heard_of_reply(reply, heard)
             if reply.committed_at is not None:
                 self._record_turn(reply, status, now)
         log.info("reply %s %s (heard %d chars)", reply_id, status, len(heard))
         await self._sink.on_reply_done(reply_id, status, event)
+
+    def _heard_of_reply(self, reply: _Reply, heard: str) -> str:
+        """The part of the agent's own reply the caller heard: Fish's
+        heard_text without the bridge's ack phrase, which the agent never wrote."""
+        heard = heard.strip()
+        ack = self._cfg.bridge_ack_phrase.strip()
+        if reply.ack_sent and ack:
+            if heard.casefold().startswith(ack.casefold()):
+                heard = heard[len(ack):].strip()
+            elif ack.casefold().startswith(heard.casefold()):
+                heard = ""  # cut off inside the ack phrase
+        return heard
 
     def _record_turn(self, reply: _Reply, status: str, done_at: float) -> None:
         metrics = TurnMetrics(
