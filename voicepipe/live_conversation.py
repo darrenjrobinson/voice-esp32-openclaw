@@ -78,6 +78,7 @@ class _Reply:
     # The interruption note this request was built with (None = there was none)
     heard_note: str | None = None
     eager_id: str | None = None
+    turn_id: str | None = None  # the caller turn a speculative reply is for
     committed_at: float | None = None
     first_token_at: float | None = None
     started_at: float | None = None  # reply.started (first audio)
@@ -204,7 +205,7 @@ class LiveConversation:
         elif kind == "turn.committed":
             await self._on_committed(event)
         elif kind == "turn.dropped":
-            log.info("turn %s dropped (%s)", event.get("turn_id"), event.get("reason"))
+            await self._on_dropped(event)
         elif kind == "reply.started":
             reply = self._find(event.get("reply_id"))
             if reply is not None and reply.started_at is None:
@@ -240,10 +241,23 @@ class LiveConversation:
         self._spec = self._start_reply(
             reply_id=f"r-{eager_id}", turn_text=text, for_=str(eager_id), eager_id=str(eager_id)
         )
+        turn_id = event.get("turn_id")
+        self._spec.turn_id = str(turn_id) if turn_id is not None else None
 
     async def _on_resumed(self, event: dict[str, Any]) -> None:
         if self._spec is not None and self._spec.eager_id == event.get("eager_id"):
             log.info("caller kept talking; dropping the speculative reply")
+            await self._drop_speculation()
+
+    async def _on_dropped(self, event: dict[str, Any]) -> None:
+        """Fish decided the sound was not a caller turn after all (noise,
+        echo, a filler). A turn.eager for the same sound may already have an
+        agent request running; it must not go on to run tools and write
+        history for a turn that never happened."""
+        turn_id = event.get("turn_id")
+        log.info("turn %s dropped (%s)", turn_id, event.get("reason"))
+        if self._spec is not None and turn_id is not None and self._spec.turn_id == str(turn_id):
+            log.info("dropping the speculative reply for the dropped turn")
             await self._drop_speculation()
 
     async def _drop_speculation(self) -> None:
@@ -259,11 +273,14 @@ class LiveConversation:
     async def _on_committed(self, event: dict[str, Any]) -> None:
         turn_id = str(event.get("turn_id"))
         text = (event.get("text") or "").strip()
-        if event.get("kind", "turn") != "turn":
-            log.info("turn %s is an aside, not answering: %s", turn_id, redact_text(text))
-            return
-        if not text:
-            log.info("turn %s committed without text; ignoring", turn_id)
+        if event.get("kind", "turn") != "turn" or not text:
+            if text:
+                log.info("turn %s is an aside, not answering: %s", turn_id, redact_text(text))
+            else:
+                log.info("turn %s committed without text; ignoring", turn_id)
+            # The turn is over and will not be answered, so neither will a
+            # reply that was being prepared for it on a turn.eager.
+            await self._drop_speculation()
             return
         log.info("caller: %s", redact_text(text))  # text only with LOG_TRANSCRIPTS=true
         self._turns += 1
