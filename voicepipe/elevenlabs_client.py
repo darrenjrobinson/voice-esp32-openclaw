@@ -26,7 +26,7 @@ from typing import AsyncIterator
 import aiohttp
 
 from .audio import PcmAudio, StreamResampler, build_wav_bytes, resample_pcm
-from .config import Config
+from .config import Config, redact_text
 from .xai_client import STTResult, TTSResult
 
 log = logging.getLogger("voicepipe.elevenlabs")
@@ -66,7 +66,7 @@ class ElevenLabsClient:
             duration_seconds=0.0,  # not reported; callers use the local audio length
             raw=body,
         )
-        log.info("STT: -> %r", result.text)
+        log.info("STT: -> %s", redact_text(result.text))
         return result
 
     def _tts_url(self, voice: str | None, stream: bool) -> str:

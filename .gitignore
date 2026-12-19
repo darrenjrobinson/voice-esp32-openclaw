@@ -1,4 +1,6 @@
 .env
+# Host-specific compose tweaks (e.g. host networking) — see README
+docker-compose.override.yml
 # Local-only planning doc — not for the public repo
 grok-voice-esp32-openclaw-prd.md
 # xAI's API reference dump (their content) — local reference only

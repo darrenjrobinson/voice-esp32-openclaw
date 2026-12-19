@@ -20,7 +20,7 @@ from typing import AsyncIterator
 
 import aiohttp
 
-from .config import Config
+from .config import Config, redact_text
 
 log = logging.getLogger("voicepipe.xai")
 
@@ -71,7 +71,7 @@ class XAIClient:
             duration_seconds=float(body.get("duration", 0.0)),
             raw=body,
         )
-        log.info("STT: %.1fs audio -> %r", result.duration_seconds, result.text)
+        log.info("STT: %.1fs audio -> %s", result.duration_seconds, redact_text(result.text))
         return result
 
     async def tts_stream(
