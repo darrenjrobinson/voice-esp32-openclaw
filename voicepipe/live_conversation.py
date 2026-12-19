@@ -130,6 +130,11 @@ class LiveConversation:
         return self.session.output_rate
 
     @property
+    def ready(self) -> bool:
+        """The Fish session is up: caller audio is being heard."""
+        return self.session.ready
+
+    @property
     def reply_active(self) -> bool:
         """A reply is being written or spoken for the current turn."""
         return self._reply is not None

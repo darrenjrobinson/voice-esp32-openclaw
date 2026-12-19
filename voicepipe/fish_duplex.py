@@ -127,6 +127,12 @@ class FishDuplexSession:
         return self._ws is not None and not self._ws.closed
 
     @property
+    def ready(self) -> bool:
+        """session.started has been received and the session is still open:
+        caller audio is flowing and turn events can arrive."""
+        return self._started_at is not None and self._ended_at is None and self.connected
+
+    @property
     def billed_seconds(self) -> float:
         """Seconds from session.started until close (or now) — what Fish bills."""
         if self._started_at is None:

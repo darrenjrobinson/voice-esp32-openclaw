@@ -151,6 +151,10 @@ class Live3DeviceMode(LiveSink):
         error: Exception | None = None
         try:
             await conv.connect()
+            if self._conv is conv and self._listening:
+                # Only now can Fish hear the caller (audio queued while
+                # connecting is sent first), so the silence window starts here.
+                self._touch()
             await conv.run()
         except asyncio.CancelledError:
             raise
@@ -163,7 +167,10 @@ class Live3DeviceMode(LiveSink):
         loop = asyncio.get_running_loop()
         while self._conv is conv:
             await asyncio.sleep(0.25)
-            if self._listening and loop.time() > self._deadline:
+            # Silence can only be judged once the session is up: until then no
+            # turn event can arrive to show that someone is speaking. A slow
+            # connect is bounded by connect()'s own timeout instead.
+            if self._listening and conv.ready and loop.time() > self._deadline:
                 await self._finish(
                     f"nothing heard for {self._cfg.live3_followup_seconds:.0f}s", only=conv
                 )
