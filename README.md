@@ -32,6 +32,8 @@ This is **not** a local-only assistant. On every turn:
 - **The transcript** is sent to your OpenClaw endpoint, together with the session key (`OPENCLAW_SESSION_KEY`). OpenClaw then sends it to whatever model provider your agent uses.
 - **The agent's reply text** is sent to the TTS provider you select.
 
+In [Live 3 mode](#live-3-mode) (`VOICE_MODE=live3`) both of those go to FishAudio instead, and the microphone is streamed for longer: from the wake word until the turn ends, and again during each follow-up listening window (up to `LIVE3_FOLLOWUP_SECONDS` of whatever the room sounds like, since no wake word gates it). Set `LIVE3_FOLLOWUP=false` to stream only after a wake word.
+
 Each provider's own retention and training terms apply. Wake-word detection runs on the device, so nothing is sent until the wake word fires. Calls to the providers use HTTPS. The OpenClaw call is plain HTTP by default (`OPENCLAW_URL`); keep it on the same host or LAN, or point it at an HTTPS endpoint. Locally, no audio is stored. Per-turn metrics (timings, character counts, durations, providers, cost) are written to `out/metrics.jsonl`, a tmpfs inside the container that is cleared when it restarts. Transcripts are **not** written to the metrics or the container logs unless you set `LOG_TRANSCRIPTS=true`; by default only their length is recorded.
 
 ## Features
@@ -178,7 +180,7 @@ Mic and speaker are both live; talk over a reply and it stops, and the agent is 
 
 ### Cost
 
-The Duplex API is billed **$1.00 per session hour**, per second, from the moment the session starts until it closes — silence and the agent's thinking time included. The bridge opens a session at the wake word and closes it when the conversation ends, so nothing is billed while the device is idle. A single question with a 10-second answer and the 8-second follow-up window is about 25 s, roughly **$0.007**; each further turn in the same conversation adds its own duration. Sessions are capped at 30 minutes by Fish. Every session is logged to `out/metrics.jsonl` (`"phase": "live3-session"`) with its billed seconds and cost.
+The Duplex API is billed **$1.00 per session hour**, per second, from the moment the session starts until it closes — silence and the agent's thinking time included. The bridge opens a session at the wake word and closes it when the conversation ends, so nothing is billed while the device is idle. A single question with a 10-second answer and the 8-second follow-up window is about 25 s, roughly **$0.007**; each further turn in the same conversation adds its own duration. Sessions are capped at 30 minutes by Fish. Every session is logged to `out/metrics.jsonl` (`"phase": "live3-session"`) with its billed seconds and cost, alongside the per-turn records — see [Cost analysis](#cost-analysis) for where that file lives. As in the classic pipeline, what was said is only written to logs and metrics with `LOG_TRANSCRIPTS=true`.
 
 ### Applying `.env` changes to a running deployment
 

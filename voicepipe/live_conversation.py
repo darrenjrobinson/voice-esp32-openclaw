@@ -28,7 +28,7 @@ from typing import Any
 
 import aiohttp
 
-from .config import Config
+from .config import Config, redact_text
 from .fish_duplex import DuplexError, FishDuplexSession, split_utf8
 from .metrics import LIVE3_PROVIDER, TurnMetrics, append_metrics, append_record, live3_session_record
 from .openclaw_client import OpenClawClient
@@ -250,12 +250,12 @@ class LiveConversation:
         turn_id = str(event.get("turn_id"))
         text = (event.get("text") or "").strip()
         if event.get("kind", "turn") != "turn":
-            log.info("turn %s is an aside, not answering: %r", turn_id, text)
+            log.info("turn %s is an aside, not answering: %s", turn_id, redact_text(text))
             return
         if not text:
             log.info("turn %s committed without text; ignoring", turn_id)
             return
-        log.info("caller: %r", text)
+        log.info("caller: %s", redact_text(text))  # text only with LOG_TRANSCRIPTS=true
         self._turns += 1
 
         approved = event.get("approved_eager_id")
