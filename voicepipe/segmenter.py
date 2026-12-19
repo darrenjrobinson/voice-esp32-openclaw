@@ -124,7 +124,8 @@ class SpeechSegmenter:
             paused = self.trailing_silence_seconds >= self._long_gap_seconds
             if long_enough or paused:
                 return self._take(self._cut)
-            return None
+            # A pause too early to use must not block the forced cut below:
+            # if no later pause ever comes, that cut is the only way out.
 
         if len(self._windows) >= self._max_windows:
             # No pause in max_seconds of speech — cut at the quietest window
