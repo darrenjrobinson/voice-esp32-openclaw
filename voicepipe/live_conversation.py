@@ -433,7 +433,11 @@ class LiveConversation:
                 self._spec = None
             if (
                 status in ("interrupted", "partial")
-                and event.get("by") == "caller"
+                # "caller": they talked over it. "client": we cancelled it for
+                # them (interrupt(), e.g. the wake word said again). Either
+                # way the caller cut it short. A cancelled speculation is also
+                # "client", but it was never committed and never played.
+                and event.get("by") in ("caller", "client")
                 and reply.committed_at is not None
                 and reply.text.strip()
             ):
