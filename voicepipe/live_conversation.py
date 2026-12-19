@@ -270,6 +270,13 @@ class LiveConversation:
             self._reply, self._spec = self._spec, None
             self._reply.turn_text = text
             self._reply.committed_at = time.perf_counter()
+            if not self._reply.sent_any:
+                # The turn committed before the agent produced anything, so no
+                # frame has carried `for` yet. Sending it now would submit the
+                # text as a held speculative reply to an eager turn that is
+                # already resolved; the Duplex guide says to omit it and send
+                # the reply normally.
+                self._reply.for_ = None
             self._reply.approved.set()
         else:
             await self._drop_speculation()
