@@ -57,6 +57,7 @@ from voicepipe.text import split_for_speech
 from voicepipe.vad import EndOfSpeechDetector
 
 from server.live3_mode import Live3DeviceMode
+from server.playback import Playback
 
 log = logging.getLogger("voicepipe.bridge")
 
@@ -90,6 +91,7 @@ class VoiceBridge:
         self._tts_rate = 48000
         self._media_player_key: int | None = None
         self._media_player_state: int = 0  # MediaPlayerState (1=IDLE, 2=PLAYING)
+        self._playback: Playback | None = None  # the announcement being waited on
         self._ack_audio: tuple[bytes, float] | None = None  # cached ack (body, seconds)
         self._relay_seq = 0
         # Whether the firmware can reopen its mic on request (follow-up turns)
@@ -153,6 +155,16 @@ class VoiceBridge:
     def _on_state(self, state) -> None:
         if self._media_player_key is not None and getattr(state, "key", None) == self._media_player_key:
             self._media_player_state = int(getattr(state, "state", 0))
+            playback = self._playback
+            if playback is not None:
+                # Recorded here, as the reports arrive, rather than by the
+                # polling loop in _play_and_wait: no report is missed, and the
+                # record is current for anyone who reads it meanwhile.
+                if self._media_player_state == self.PLAYING:
+                    if playback.started_at is None:
+                        playback.started_at = time.monotonic()
+                elif playback.started_at is not None and playback.ended_at is None:
+                    playback.ended_at = time.monotonic()
 
     async def _probe_announcement_format(self) -> None:
         """The device's media player dictates the TTS format — the BOX-3
@@ -375,29 +387,52 @@ class VoiceBridge:
             await asyncio.sleep(0.1)
         log.warning("player still PLAYING after STOP; continuing anyway")
 
-    async def _play_and_wait(self, url: str, duration_seconds: float, label: str = "") -> None:
+    async def _play_and_wait(
+        self, url: str, duration_seconds: float, label: str = "", playback: Playback | None = None
+    ) -> bool:
         """Start an announcement and wait for the media player to go idle
         (state tracked via subscribe_states). Timeouts are sized from the
-        chunk's actual audio duration so a wedge can't hang the turn."""
+        chunk's actual audio duration so a wedge can't hang the turn.
+
+        Returns True only if the playback is confirmed: the player was seen
+        to start, ran for about the clip's length and stopped by itself.
+        False if it never started, wedged, or stopped almost at once. Pass a
+        Playback to read the same record while this call is still waiting."""
         await self._ensure_player_idle()
-        self._api.media_player_command(self._media_player_key, media_url=url, announcement=True)
+        if playback is None:
+            playback = Playback(duration_seconds)
+        self._playback = playback
+        try:
+            self._api.media_player_command(self._media_player_key, media_url=url, announcement=True)
 
-        loop = asyncio.get_event_loop()
-        start_deadline = loop.time() + 10
-        while self._media_player_state != self.PLAYING:
-            if loop.time() > start_deadline:
-                log.warning("%s: playback never started", label)
-                return
-            await asyncio.sleep(0.1)
+            loop = asyncio.get_event_loop()
+            start_deadline = loop.time() + 10
+            while self._media_player_state != self.PLAYING and playback.started_at is None:
+                if loop.time() > start_deadline:
+                    playback.failed = True
+                    log.warning("%s: playback never started", label)
+                    return False
+                await asyncio.sleep(0.1)
 
-        finish_deadline = loop.time() + duration_seconds + 15
-        while self._media_player_state == self.PLAYING:
-            if loop.time() > finish_deadline:
-                log.warning("%s: still PLAYING %.0fs past expected end — treating as wedged", label, 15.0)
-                await self._ensure_player_idle()
-                return
-            await asyncio.sleep(0.1)
-        log.info("%s played (%.1fs)", label, duration_seconds)
+            finish_deadline = loop.time() + duration_seconds + 15
+            while self._media_player_state == self.PLAYING:
+                if loop.time() > finish_deadline:
+                    playback.failed = True
+                    log.warning("%s: still PLAYING %.0fs past expected end — treating as wedged", label, 15.0)
+                    await self._ensure_player_idle()
+                    return False
+                await asyncio.sleep(0.1)
+            if playback.completed:
+                log.info("%s played (%.1fs)", label, duration_seconds)
+                return True
+            log.warning(
+                "%s: playback not confirmed (the player was busy for %.1fs of a %.1fs clip)",
+                label, playback.playing_seconds, duration_seconds,
+            )
+            return False
+        finally:
+            if self._playback is playback:
+                self._playback = None
 
     async def _start_tts_relay(self, text: str) -> tuple[str, float]:
         """Synthesize the reply; return (device-fetchable URL, audio seconds).
