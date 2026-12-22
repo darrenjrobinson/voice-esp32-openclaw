@@ -32,14 +32,17 @@ This is **not** a local-only assistant. On every turn:
 - **The transcript** is sent to your OpenClaw endpoint, together with the session key (`OPENCLAW_SESSION_KEY`). OpenClaw then sends it to whatever model provider your agent uses.
 - **The agent's reply text** is sent to the TTS provider you select.
 
+In [Live 3 mode](#live-3-mode) (`VOICE_MODE=live3`) both of those go to FishAudio instead, and the microphone is streamed for longer: from the wake word until the turn ends, and again during each follow-up listening window (up to `LIVE3_FOLLOWUP_SECONDS` of whatever the room sounds like, since no wake word gates it). Set `LIVE3_FOLLOWUP=false` to stream only after a wake word.
+
 Each provider's own retention and training terms apply. Wake-word detection runs on the device, so nothing is sent until the wake word fires. Calls to the providers use HTTPS. The OpenClaw call is plain HTTP by default (`OPENCLAW_URL`); keep it on the same host or LAN, or point it at an HTTPS endpoint. Locally, no audio is stored. Per-turn metrics (timings, character counts, durations, providers, cost) are written to `out/metrics.jsonl`, a tmpfs inside the container that is cleared when it restarts. Transcripts are **not** written to the metrics or the container logs unless you set `LOG_TRANSCRIPTS=true`; by default only their length is recorded.
 
 ## Features
 
 - **Switchable STT/TTS providers** — `STT_PROVIDER` and `TTS_PROVIDER` select xAI, ElevenLabs, or FishAudio independently, so you can run everything on one provider or split them (e.g. cheap xAI STT + a FishAudio custom voice for TTS).
+- **Live 3 mode (optional)** — `VOICE_MODE=live3` hands listening and speaking to [Fish Audio Live 3](https://fish.ai/live3/): model-based turn detection instead of an energy VAD, the Live 3 voice, and follow-up turns without repeating the wake word. See [Live 3 mode](#live-3-mode).
 - **Direct ESP32 ↔ agent pipeline** — no Home Assistant dependency; HA can coexist for the device's non-voice entities.
 - **Sentence-chunked playback** — the first sentence speaks while the rest is still synthesizing; chunk N+1 synthesizes during chunk N's playback.
-- **Spoken acknowledgment** — a cached phrase ("Fine, give me a moment.") plays right after transcription, so long agent turns (tool calls can take 60 s+) never feel dead.
+- **Spoken acknowledgment** — a cached phrase ("Fine, give me a moment.") plays right after transcription, so long agent turns (tool calls can take 60 s+) never feel dead. In Live 3 mode it only plays when the agent is slower than `LIVE3_ACK_DELAY_SECONDS`.
 - **Voice-style brevity prompt** — replies are steered to 1–3 spoken sentences via a system message (fully configurable).
 - **Loudness handling** — peak normalization of quiet TTS PCM plus per-reply device volume.
 - **Self-healing playback** — wedged announcements are detected and cleared remotely; duration-sized timeouts mean a bad turn can't hang the assistant.
@@ -125,6 +128,74 @@ Say the wake word. Done.
 - **ElevenLabs audio path**: the API serves PCM at `ELEVENLABS_OUTPUT_RATE` (24 kHz on free tier); the bridge resamples to the device's advertised rate (48 kHz FLAC on the BOX-3) transparently, so no firmware or format concerns apply.
 - **FishAudio audio path**: the API serves PCM at `FISHAUDIO_OUTPUT_RATE` (44.1 kHz by default); resampled the same way as ElevenLabs. `FISHAUDIO_VOICE_ID` is the `reference_id` shown in a Fish Audio voice's share link (`fish.audio/app/text-to-speech/?modelId=<reference_id>`).
 - **Language**: `XAI_TTS_LANGUAGE` sets the spoken language for all three providers. It defaults to `en`, but you can set any language code your providers support (for example `de`, `fr`, `ja`). `auto` drops the language hint from STT requests so the provider detects the spoken language.
+
+## Live 3 mode
+
+[Live 3](https://fish.ai/live3/) is Fish Audio's full-duplex speech model, reached through their [Duplex API](https://docs.fish.audio/features/duplex-api): one WebSocket per conversation that takes the microphone stream, decides when you have finished speaking, transcribes it, and speaks whatever reply text it is given. With `VOICE_MODE=live3` the bridge uses it in place of the VAD, STT and TTS stages. **OpenClaw still writes every reply** — Live 3 is the ears and the voice, not the brain.
+
+```
+VOICE_MODE=live3
+FISHAUDIO_API_KEY=…          # scoped keys need the realtime:write scope
+```
+
+```
+"Yo Marvin" ─► mic stream ─► Live 3 ── turn committed {text} ──► OpenClaw (streamed)
+                              ▲                                      │ reply text, as it is written
+   speaker ◄─ announcements ◄─┴────────── reply audio ◄──────────────┘
+      └─ then the mic reopens by itself for a follow-up (no wake word)
+```
+
+What changes compared with the classic pipeline:
+
+- **Turn detection is Live 3's**, not the `VAD_*` energy gate — no threshold to tune for a quiet mic, and a pause mid-sentence does not cut you off.
+- **Follow-up turns need no wake word.** After each reply the device listens again; if nothing is said for `LIVE3_FOLLOWUP_SECONDS` the conversation ends and the device goes back to waiting for the wake word. Saying the wake word between two parts of a long reply cuts the reply short. The agent is then told how much of its reply the device had actually played.
+- **The reply is streamed.** OpenClaw's text goes to Live 3 as it is written, and the speech comes back as one continuous stream that the bridge cuts at natural pauses and plays piece by piece (the device can only play complete files).
+- **The ack phrase is spoken by Live 3**, and only when the agent has produced nothing for `LIVE3_ACK_DELAY_SECONDS` (default 1.5 s) after you finish, instead of on every turn. See [Tuning the delays](#tuning-the-delays).
+- `STT_PROVIDER`, `TTS_PROVIDER` and the `VAD_*` settings are ignored in this mode.
+
+### It is half-duplex on the device — and why
+
+Live 3 can listen while it speaks, and stop when you talk over it. **A stock-firmware ESPHome device cannot give it the chance**: the `voice_assistant` component closes the microphone for as long as the speaker is playing (deliberately — with no echo cancellation the device would hear and answer itself), and ESPHome has no echo cancellation to make an open mic usable. No YAML change alters that; talking over a reply on the BOX-3 needs different firmware with acoustic echo cancellation. So on the device this mode is *conversational* — natural turn-taking and no wake word between turns — but you wait for a reply to finish.
+
+To hear real full duplex with your own agent today, run the same Live 3 + OpenClaw conversation on a computer:
+
+```bash
+python scripts/live3_local.py            # use a headset — there is no echo cancellation here either
+```
+
+Mic and speaker are both live; talk over a reply and it stops, and the agent is told how much of its answer you actually heard.
+
+### Settings
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `VOICE_MODE` | `pipeline` | `live3` enables this mode |
+| `FISHAUDIO_LIVE_VOICE_ID` | *(empty)* | Live 3 voice `reference_id`. Empty uses `FISHAUDIO_VOICE_ID`, and Fish's default voice if that is empty too |
+| `LIVE3_LANGUAGE` | *(follows `XAI_TTS_LANGUAGE`)* | `en`, `zh`, `ja`, `es`, `pt`, `fr`, `de` or `ko` |
+| `LIVE3_FOLLOWUP` | `true` | Listen again after each reply without the wake word. Needs firmware that advertises `start_conversation` (the bridge warns at connect if it does not); set `false` to require the wake word every turn |
+| `LIVE3_FOLLOWUP_SECONDS` | `8` | Silence after which listening stops and the conversation (and its billing) ends |
+| `LIVE3_ACK_DELAY_SECONDS` | `1.5` | Speak `BRIDGE_ACK_PHRASE` if the agent has said nothing this long after you finish. Agents with tools often take 2–4 s to start, so the ack plays on most turns at the default; raise it to skip the ack on fast answers |
+| `LIVE3_EAGER` | `false` | Start the agent on Live 3's *predicted* end of turn for a faster reply. If you keep talking the request is cancelled — but an agent with tools may already have acted on the half-finished sentence, hence off by default |
+| `LIVE3_NOISE_CANCELLATION` | `true` | Fish-side noise cancellation on the mic audio |
+| `LIVE3_OWN_SPEECH` | `quiet` | `natural` lets Live 3 add breaths and small fillers of its own |
+
+### Tuning the delays
+
+Three settings decide how long Live 3 waits at different points in a conversation:
+
+| Setting | Default | What it waits for | When to change it |
+|---|---|---|---|
+| `LIVE3_ACK_DELAY_SECONDS` | `1.5` | How long after you finish speaking the agent may stay silent before `BRIDGE_ACK_PHRASE` ("Fine, give me a moment.") is spoken. If the agent starts replying first, the ack is skipped | An agent with tools often takes 2–4 s to produce its first words, so at the default the ack plays on most turns. Raise it (4 s worked well in testing on a BOX-3) to skip the ack on quick answers while still covering slow ones. Lower it if you want the acknowledgment sooner |
+| `LIVE3_FOLLOWUP_SECONDS` | `8` | Silence after a reply before the conversation closes and the device goes back to waiting for the wake word | Shorter saves billing time; longer gives you more time to think of a follow-up. Billing runs for the whole window |
+| `LIVE3_EAGER` | `false` | Whether the agent starts on Live 3's *predicted* end of turn instead of the confirmed one | Faster replies, but see the warning in the table above: an agent with tools may act on a half-finished sentence |
+
+To see how long your agent really takes, look at `out/metrics.jsonl`: each Live 3 turn records `agent_first_token_seconds` (agent response time) and `ack_spoken` (whether the ack played). Set `LIVE3_ACK_DELAY_SECONDS` a little above your typical `agent_first_token_seconds` and the ack will only appear on genuinely slow turns.
+
+Reply audio is cut into pieces at natural pauses and each piece is fetched and played by the device as a complete file, so on the BOX-3 you may hear short gaps between the pieces of a longer reply.
+
+### Cost
+
+The Duplex API is billed **$1.00 per session hour**, per second, from the moment the session starts until it closes — silence and the agent's thinking time included. The bridge opens a session at the wake word and closes it when the conversation ends, so nothing is billed while the device is idle. A single question with a 10-second answer and the 8-second follow-up window is about 25 s, roughly **$0.007**; each further turn in the same conversation adds its own duration. Sessions are capped at 30 minutes by Fish. Every session is logged to `out/metrics.jsonl` (`"phase": "live3-session"`) with its billed seconds and cost, alongside the per-turn records — see [Cost analysis](#cost-analysis) for where that file lives. As in the classic pipeline, what was said is only written to logs and metrics with `LOG_TRANSCRIPTS=true`.
 
 ### Applying `.env` changes to a running deployment
 
@@ -222,15 +293,19 @@ Practical notes:
 - STT is cheap on any provider — the split combo (xAI STT + ElevenLabs/FishAudio TTS) saves a fraction of a cent per turn over using the same provider for both, so choose STT by accuracy/latency preference rather than cost; TTS is where the money goes (except on FishAudio's free `s2.1-pro-free` model, which has none).
 - The ack phrase is synthesized once per container start (~23 chars), then cached.
 - Agent (OpenClaw) costs are whatever your agent burns — not counted here.
+- [Live 3 mode](#live-3-mode) is billed differently — by session time, not by audio or characters — and replaces both columns above.
 
 ## Latency expectations
 
 For a typical turn: ~1 s STT + **agent time** + ~2–4 s to first audio. Agent time dominates — 3–7 s for simple questions, 60 s+ when the agent does real tool work; the ack phrase covers that gap. The voice pipeline itself contributes well under 10 s end-to-end, and Wyoming/HTTP transport overhead is negligible (measured ~7 ms).
 
+In [Live 3 mode](#live-3-mode) there is no separate STT stage and no end-of-speech silence wait: in testing on a BOX-3, the ack (or the first reply audio) started about 1.7–2 s after the end of the caller's turn. Agent time still dominates. See [Tuning the delays](#tuning-the-delays).
+
 ## Also in this repo
 
 - **`server/tts_server.py`** — a Wyoming-protocol TTS server (port 10200, started by the default compose profile) that registers in Home Assistant exactly like Piper, with the same streaming/normalization stack and the same provider selection. Useful as an HA-integrated fallback or if you only want this TTS inside HA: add the *Wyoming Protocol* integration pointing at the host, then select `grok-voice` (or `elevenlabs-tts`/`fishaudio-tts`) as the pipeline TTS.
 - **`server/pipeline_server.py` + `satellite/simulate_satellite.py`** — a Wyoming pipeline server and satellite emulator used to validate the STT→agent→TTS core without hardware.
+- **`scripts/live3_local.py`** — full-duplex Live 3 + OpenClaw conversation on this computer's mic and speaker (headset recommended); see [Live 3 mode](#live-3-mode). `python -m voicepipe.fish_duplex --wav audio/simple_query.wav` is the no-hardware smoke test of the Duplex API itself.
 - **`scripts/phase0a_roundtrip.py`** — bare-API round trip (WAV → STT → chat → TTS) with per-stage latency and cost reporting; every turn also appends metrics to `out/metrics.jsonl`.
 - **`scripts/test_tts_server.py`** — HA-mimicking Wyoming TTS client that measures time-to-first-audio.
 - **`scripts/custom_voice.py`** — list/preview/create/delete xAI voices, including custom voice cloning from a ≤120 s reference recording (`--create` requires the feature enabled on your xAI team; the console offers up to 30 free where available).

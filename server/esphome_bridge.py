@@ -15,6 +15,10 @@ STT/TTS providers (xAI or ElevenLabs) are selected via STT_PROVIDER /
 TTS_PROVIDER. TTS audio is streamed: synthesis chunks are relayed into the
 HTTP response as they arrive, so playback starts before synthesis finishes.
 
+VOICE_MODE=live3 swaps the VAD/STT/TTS stages for Fish Audio's Live 3 (one
+Duplex session per conversation, follow-up turns without the wake word) —
+see server/live3_mode.py. The device side of a turn is the same.
+
 IMPORTANT: only one voice-assistant subscriber per device — disable/disconnect
 HA's esphome integration for this device while the bridge is running.
 
@@ -36,6 +40,7 @@ from aioesphomeapi import (
     ReconnectLogic,
     VoiceAssistantAudioSettings,
     VoiceAssistantEventType as VAEvent,
+    VoiceAssistantFeature,
 )
 
 import sys
@@ -50,6 +55,9 @@ from voicepipe.openclaw_client import OpenClawClient
 from voicepipe.providers import create_stt_client, create_tts_client
 from voicepipe.text import split_for_speech
 from voicepipe.vad import EndOfSpeechDetector
+
+from server.live3_mode import Live3DeviceMode
+from server.playback import Playback
 
 log = logging.getLogger("voicepipe.bridge")
 
@@ -83,7 +91,16 @@ class VoiceBridge:
         self._tts_rate = 48000
         self._media_player_key: int | None = None
         self._media_player_state: int = 0  # MediaPlayerState (1=IDLE, 2=PLAYING)
+        self._playback: Playback | None = None  # the announcement being waited on
         self._ack_audio: tuple[bytes, float] | None = None  # cached ack (body, seconds)
+        self._relay_seq = 0
+        # Whether the firmware can reopen its mic on request (follow-up turns)
+        self._can_start_conversation = False
+        # VOICE_MODE=live3: Fish Live 3 handles listening and speaking
+        self._live3: Live3DeviceMode | None = None
+        if cfg.voice_mode == "live3":
+            self._live3 = Live3DeviceMode(self, cfg, session)
+            log.info("voice mode: live3 (Fish Audio Live 3 + OpenClaw)")
 
     # -- connection ---------------------------------------------------------
 
@@ -119,6 +136,14 @@ class VoiceBridge:
     async def _on_connect(self) -> None:
         info = await self._api.device_info()
         log.info("Connected to %s (%s, ESPHome %s)", info.name, info.mac_address, info.esphome_version)
+        self._can_start_conversation = bool(
+            info.voice_assistant_feature_flags & VoiceAssistantFeature.START_CONVERSATION
+        )
+        if self._live3 is not None and self._cfg.live3_followup and not self._can_start_conversation:
+            log.warning(
+                "firmware does not advertise START_CONVERSATION: Live 3 follow-up "
+                "turns will need the wake word"
+            )
         await self._probe_announcement_format()
         self._api.subscribe_states(self._on_state)
         self._unsubscribe = self._api.subscribe_voice_assistant(
@@ -130,6 +155,16 @@ class VoiceBridge:
     def _on_state(self, state) -> None:
         if self._media_player_key is not None and getattr(state, "key", None) == self._media_player_key:
             self._media_player_state = int(getattr(state, "state", 0))
+            playback = self._playback
+            if playback is not None:
+                # Recorded here, as the reports arrive, rather than by the
+                # polling loop in _play_and_wait: no report is missed, and the
+                # record is current for anyone who reads it meanwhile.
+                if self._media_player_state == self.PLAYING:
+                    if playback.started_at is None:
+                        playback.started_at = time.monotonic()
+                elif playback.started_at is not None and playback.ended_at is None:
+                    playback.ended_at = time.monotonic()
 
     async def _probe_announcement_format(self) -> None:
         """The device's media player dictates the TTS format — the BOX-3
@@ -156,6 +191,8 @@ class VoiceBridge:
     async def _on_disconnect(self, expected_disconnect: bool) -> None:
         log.warning("Disconnected from ESP32 (expected=%s)", expected_disconnect)
         self._cancel_turn()
+        if self._live3 is not None:
+            await self._live3.shutdown()
 
     # -- voice assistant callbacks (called by aioesphomeapi) -----------------
 
@@ -167,6 +204,9 @@ class VoiceBridge:
         wake_word_phrase: str | None,
     ) -> int | None:
         log.info("pipeline start (wake=%r, conversation=%s)", wake_word_phrase, conversation_id or "-")
+        if self._live3 is not None:
+            await self._live3.pipeline_started(wake_word_phrase)
+            return 0  # 0 = send mic audio over the API connection, no UDP
         self._cancel_turn()
         while not self._audio_q.empty():  # drop any stale audio
             self._audio_q.get_nowait()
@@ -174,10 +214,16 @@ class VoiceBridge:
         return 0  # 0 = send mic audio over the API connection, no UDP
 
     async def _handle_audio(self, data: bytes, _extra: bytes | None = None) -> None:
+        if self._live3 is not None:
+            self._live3.mic_audio(data)
+            return
         await self._audio_q.put(data)
 
     async def _handle_pipeline_stop(self, abort: bool) -> None:
         log.info("pipeline stop from device (abort=%s)", abort)
+        if self._live3 is not None:
+            await self._live3.pipeline_stopped(abort)
+            return
         if abort:
             self._cancel_turn()
 
@@ -341,29 +387,52 @@ class VoiceBridge:
             await asyncio.sleep(0.1)
         log.warning("player still PLAYING after STOP; continuing anyway")
 
-    async def _play_and_wait(self, url: str, duration_seconds: float, label: str = "") -> None:
+    async def _play_and_wait(
+        self, url: str, duration_seconds: float, label: str = "", playback: Playback | None = None
+    ) -> bool:
         """Start an announcement and wait for the media player to go idle
         (state tracked via subscribe_states). Timeouts are sized from the
-        chunk's actual audio duration so a wedge can't hang the turn."""
+        chunk's actual audio duration so a wedge can't hang the turn.
+
+        Returns True only if the playback is confirmed: the player was seen
+        to start, ran for about the clip's length and stopped by itself.
+        False if it never started, wedged, or stopped almost at once. Pass a
+        Playback to read the same record while this call is still waiting."""
         await self._ensure_player_idle()
-        self._api.media_player_command(self._media_player_key, media_url=url, announcement=True)
+        if playback is None:
+            playback = Playback(duration_seconds)
+        self._playback = playback
+        try:
+            self._api.media_player_command(self._media_player_key, media_url=url, announcement=True)
 
-        loop = asyncio.get_event_loop()
-        start_deadline = loop.time() + 10
-        while self._media_player_state != self.PLAYING:
-            if loop.time() > start_deadline:
-                log.warning("%s: playback never started", label)
-                return
-            await asyncio.sleep(0.1)
+            loop = asyncio.get_event_loop()
+            start_deadline = loop.time() + 10
+            while self._media_player_state != self.PLAYING and playback.started_at is None:
+                if loop.time() > start_deadline:
+                    playback.failed = True
+                    log.warning("%s: playback never started", label)
+                    return False
+                await asyncio.sleep(0.1)
 
-        finish_deadline = loop.time() + duration_seconds + 15
-        while self._media_player_state == self.PLAYING:
-            if loop.time() > finish_deadline:
-                log.warning("%s: still PLAYING %.0fs past expected end — treating as wedged", label, 15.0)
-                await self._ensure_player_idle()
-                return
-            await asyncio.sleep(0.1)
-        log.info("%s played (%.1fs)", label, duration_seconds)
+            finish_deadline = loop.time() + duration_seconds + 15
+            while self._media_player_state == self.PLAYING:
+                if loop.time() > finish_deadline:
+                    playback.failed = True
+                    log.warning("%s: still PLAYING %.0fs past expected end — treating as wedged", label, 15.0)
+                    await self._ensure_player_idle()
+                    return False
+                await asyncio.sleep(0.1)
+            if playback.completed:
+                log.info("%s played (%.1fs)", label, duration_seconds)
+                return True
+            log.warning(
+                "%s: playback not confirmed (the player was busy for %.1fs of a %.1fs clip)",
+                label, playback.playing_seconds, duration_seconds,
+            )
+            return False
+        finally:
+            if self._playback is playback:
+                self._playback = None
 
     async def _start_tts_relay(self, text: str) -> tuple[str, float]:
         """Synthesize the reply; return (device-fetchable URL, audio seconds).
@@ -376,10 +445,15 @@ class VoiceBridge:
           rejects it and the player refetches forever.
         So: synthesize PCM at the device's rate, encode FLAC, serve complete.
         """
-        relay_id = f"{int(time.time() * 1000):x}"
-        self._prune_relays()
-
         pcm_audio = normalize_pcm(await self._synthesize_pcm(text, self._tts_rate))
+        return self._publish_pcm(pcm_audio)
+
+    def _publish_pcm(self, pcm_audio: PcmAudio) -> tuple[str, float]:
+        """Encode PCM (already at the device's rate) in the device's
+        announcement format and make it fetchable; return (URL, seconds)."""
+        self._prune_relays()
+        self._relay_seq += 1
+        relay_id = f"{int(time.time() * 1000):x}-{self._relay_seq:x}"
         if self._tts_format == "flac":
             body, content_type, ext = encode_flac(pcm_audio), "audio/flac", "flac"
         else:  # non-BOX-3 device that accepts wav

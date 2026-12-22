@@ -9,6 +9,10 @@ Cost model (provider pricing confirmed 2026-07-17, FishAudio 2026-07-31):
   FishAudio  STT (transcribe-1) $0.36/hour; TTS $15.00 per 1M UTF-8 bytes
              (approximated here as per-character, like the other providers'
              ASCII-text figures), free on the s2.1-pro-free model
+  Live 3     (Fish Duplex API, confirmed 2026-12-19) $1.00 per session hour,
+             billed per second from session.started to close, silence
+             included. It replaces both STT and TTS, so a Live 3 turn has no
+             per-stage cost; the cost is logged once per session instead.
 """
 from __future__ import annotations
 
@@ -31,6 +35,9 @@ FISHAUDIO_STT_USD_PER_HOUR = 0.36
 FISHAUDIO_TTS_USD_PER_MILLION_CHARS = 15.00
 # The s2.1-pro-free model is free
 FISHAUDIO_FREE_MODEL_KEYWORD = "free"
+LIVE3_USD_PER_SESSION_HOUR = 1.00
+# Provider name recorded for turns handled by Live 3 (no per-stage cost)
+LIVE3_PROVIDER = "live3"
 
 
 @dataclass
@@ -60,6 +67,8 @@ class TurnMetrics:
 
     @property
     def stt_cost_usd(self) -> float:
+        if self.stt_provider == LIVE3_PROVIDER:
+            return 0.0  # billed per session, see live3_session_record
         if self.stt_provider == "elevenlabs":
             rate = ELEVENLABS_STT_USD_PER_HOUR
         elif self.stt_provider == "fishaudio":
@@ -78,6 +87,8 @@ class TurnMetrics:
 
     @property
     def tts_cost_usd(self) -> float:
+        if self.tts_provider == LIVE3_PROVIDER:
+            return 0.0  # billed per session, see live3_session_record
         if self.tts_provider == "elevenlabs":
             # API billing equivalent; subscription tiers draw from the monthly allowance
             return (self.tts_credits / 1000.0) * ELEVENLABS_USD_PER_1K_CREDITS
@@ -126,10 +137,30 @@ class TurnMetrics:
         }
 
 
-def append_metrics(metrics: TurnMetrics, out_dir: str = "out") -> Path:
+def live3_cost_usd(session_seconds: float) -> float:
+    return (session_seconds / 3600.0) * LIVE3_USD_PER_SESSION_HOUR
+
+
+def live3_session_record(session_id: str, session_seconds: float, turns: int) -> dict:
+    """One record per Live 3 session — where its cost is accounted."""
+    return {
+        "ts": datetime.now(timezone.utc).isoformat(),
+        "phase": "live3-session",
+        "session_id": session_id,
+        "session_seconds": round(session_seconds, 2),
+        "turns": turns,
+        "total_cost_usd": round(live3_cost_usd(session_seconds), 6),
+    }
+
+
+def append_record(record: dict, out_dir: str = "out") -> Path:
     path = Path(out_dir)
     path.mkdir(parents=True, exist_ok=True)
     file = path / "metrics.jsonl"
     with file.open("a", encoding="utf-8") as f:
-        f.write(json.dumps(metrics.to_record(), ensure_ascii=False) + "\n")
+        f.write(json.dumps(record, ensure_ascii=False) + "\n")
     return file
+
+
+def append_metrics(metrics: TurnMetrics, out_dir: str = "out") -> Path:
+    return append_record(metrics.to_record(), out_dir)
