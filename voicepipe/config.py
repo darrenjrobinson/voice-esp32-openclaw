@@ -66,6 +66,9 @@ class Config:
     live3_followup: bool = True
     # Seconds of listening without any speech before the conversation ends
     live3_followup_seconds: float = 8.0
+    # Speak the ack phrase if the agent has said nothing this long after the
+    # turn commits. Raise it to skip the ack on fast answers.
+    live3_ack_delay_seconds: float = 1.5
     live3_noise_cancellation: bool = True
     live3_own_speech: str = "quiet"  # "quiet" | "natural" (breaths, fillers)
     tts_sample_rate: int = 24000
@@ -231,6 +234,9 @@ def load_config(require_xai_key: bool = True) -> Config:
         live3_followup=os.environ.get("LIVE3_FOLLOWUP", "true").strip().lower() != "false",
         live3_followup_seconds=float(
             os.environ.get("LIVE3_FOLLOWUP_SECONDS", "").strip() or Config.live3_followup_seconds
+        ),
+        live3_ack_delay_seconds=float(
+            os.environ.get("LIVE3_ACK_DELAY_SECONDS", "").strip() or Config.live3_ack_delay_seconds
         ),
         live3_noise_cancellation=(
             os.environ.get("LIVE3_NOISE_CANCELLATION", "true").strip().lower() != "false"

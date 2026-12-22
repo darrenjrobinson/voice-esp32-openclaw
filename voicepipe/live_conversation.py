@@ -37,8 +37,6 @@ from .openclaw_client import OpenClawClient
 
 log = logging.getLogger("voicepipe.live")
 
-# Speak the ack phrase if the agent has produced nothing after this long
-ACK_DELAY_SECONDS = 1.5
 # reply.text frames are capped at 4,096 bytes of text; stay clear of it
 MAX_TEXT_BYTES = 3500
 AGENT_FAILURE_PHRASE = "Sorry, I could not get an answer from the agent."
@@ -424,7 +422,7 @@ class LiveConversation:
         """Cover a slow agent with the ack phrase — only once the turn is
         confirmed, and only if the agent still has not said anything."""
         await reply.approved.wait()
-        await asyncio.sleep(ACK_DELAY_SECONDS)
+        await asyncio.sleep(self._cfg.live3_ack_delay_seconds)
         if reply.first_token_at is None and not reply.ack_sent:
             reply.ack_sent = True
             log.info("agent still thinking; speaking the ack phrase")

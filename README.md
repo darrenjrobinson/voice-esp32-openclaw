@@ -42,7 +42,7 @@ Each provider's own retention and training terms apply. Wake-word detection runs
 - **Live 3 mode (optional)** — `VOICE_MODE=live3` hands listening and speaking to [Fish Audio Live 3](https://fish.ai/live3/): model-based turn detection instead of an energy VAD, the Live 3 voice, and follow-up turns without repeating the wake word. See [Live 3 mode](#live-3-mode).
 - **Direct ESP32 ↔ agent pipeline** — no Home Assistant dependency; HA can coexist for the device's non-voice entities.
 - **Sentence-chunked playback** — the first sentence speaks while the rest is still synthesizing; chunk N+1 synthesizes during chunk N's playback.
-- **Spoken acknowledgment** — a cached phrase ("Fine, give me a moment.") plays right after transcription, so long agent turns (tool calls can take 60 s+) never feel dead.
+- **Spoken acknowledgment** — a cached phrase ("Fine, give me a moment.") plays right after transcription, so long agent turns (tool calls can take 60 s+) never feel dead. In Live 3 mode it only plays when the agent is slower than `LIVE3_ACK_DELAY_SECONDS`.
 - **Voice-style brevity prompt** — replies are steered to 1–3 spoken sentences via a system message (fully configurable).
 - **Loudness handling** — peak normalization of quiet TTS PCM plus per-reply device volume.
 - **Self-healing playback** — wedged announcements are detected and cleared remotely; duration-sized timeouts mean a bad turn can't hang the assistant.
@@ -150,7 +150,7 @@ What changes compared with the classic pipeline:
 - **Turn detection is Live 3's**, not the `VAD_*` energy gate — no threshold to tune for a quiet mic, and a pause mid-sentence does not cut you off.
 - **Follow-up turns need no wake word.** After each reply the device listens again; if nothing is said for `LIVE3_FOLLOWUP_SECONDS` the conversation ends and the device goes back to waiting for the wake word. Saying the wake word between two parts of a long reply cuts the reply short. The agent is then told how much of its reply the device had actually played.
 - **The reply is streamed.** OpenClaw's text goes to Live 3 as it is written, and the speech comes back as one continuous stream that the bridge cuts at natural pauses and plays piece by piece (the device can only play complete files).
-- **The ack phrase is spoken by Live 3**, and only when the agent has produced nothing after 1.5 s, instead of on every turn.
+- **The ack phrase is spoken by Live 3**, and only when the agent has produced nothing for `LIVE3_ACK_DELAY_SECONDS` (default 1.5 s) after you finish, instead of on every turn. See [Tuning the delays](#tuning-the-delays).
 - `STT_PROVIDER`, `TTS_PROVIDER` and the `VAD_*` settings are ignored in this mode.
 
 ### It is half-duplex on the device — and why
@@ -174,9 +174,24 @@ Mic and speaker are both live; talk over a reply and it stops, and the agent is 
 | `LIVE3_LANGUAGE` | *(follows `XAI_TTS_LANGUAGE`)* | `en`, `zh`, `ja`, `es`, `pt`, `fr`, `de` or `ko` |
 | `LIVE3_FOLLOWUP` | `true` | Listen again after each reply without the wake word. Needs firmware that advertises `start_conversation` (the bridge warns at connect if it does not); set `false` to require the wake word every turn |
 | `LIVE3_FOLLOWUP_SECONDS` | `8` | Silence after which listening stops and the conversation (and its billing) ends |
+| `LIVE3_ACK_DELAY_SECONDS` | `1.5` | Speak `BRIDGE_ACK_PHRASE` if the agent has said nothing this long after you finish. Agents with tools often take 2–4 s to start, so the ack plays on most turns at the default; raise it to skip the ack on fast answers |
 | `LIVE3_EAGER` | `false` | Start the agent on Live 3's *predicted* end of turn for a faster reply. If you keep talking the request is cancelled — but an agent with tools may already have acted on the half-finished sentence, hence off by default |
 | `LIVE3_NOISE_CANCELLATION` | `true` | Fish-side noise cancellation on the mic audio |
 | `LIVE3_OWN_SPEECH` | `quiet` | `natural` lets Live 3 add breaths and small fillers of its own |
+
+### Tuning the delays
+
+Three settings decide how long Live 3 waits at different points in a conversation:
+
+| Setting | Default | What it waits for | When to change it |
+|---|---|---|---|
+| `LIVE3_ACK_DELAY_SECONDS` | `1.5` | How long after you finish speaking the agent may stay silent before `BRIDGE_ACK_PHRASE` ("Fine, give me a moment.") is spoken. If the agent starts replying first, the ack is skipped | An agent with tools often takes 2–4 s to produce its first words, so at the default the ack plays on most turns. Raise it (4 s worked well in testing on a BOX-3) to skip the ack on quick answers while still covering slow ones. Lower it if you want the acknowledgment sooner |
+| `LIVE3_FOLLOWUP_SECONDS` | `8` | Silence after a reply before the conversation closes and the device goes back to waiting for the wake word | Shorter saves billing time; longer gives you more time to think of a follow-up. Billing runs for the whole window |
+| `LIVE3_EAGER` | `false` | Whether the agent starts on Live 3's *predicted* end of turn instead of the confirmed one | Faster replies, but see the warning in the table above: an agent with tools may act on a half-finished sentence |
+
+To see how long your agent really takes, look at `out/metrics.jsonl`: each Live 3 turn records `agent_first_token_seconds` (agent response time) and `ack_spoken` (whether the ack played). Set `LIVE3_ACK_DELAY_SECONDS` a little above your typical `agent_first_token_seconds` and the ack will only appear on genuinely slow turns.
+
+Reply audio is cut into pieces at natural pauses and each piece is fetched and played by the device as a complete file, so on the BOX-3 you may hear short gaps between the pieces of a longer reply.
 
 ### Cost
 
@@ -283,6 +298,8 @@ Practical notes:
 ## Latency expectations
 
 For a typical turn: ~1 s STT + **agent time** + ~2–4 s to first audio. Agent time dominates — 3–7 s for simple questions, 60 s+ when the agent does real tool work; the ack phrase covers that gap. The voice pipeline itself contributes well under 10 s end-to-end, and Wyoming/HTTP transport overhead is negligible (measured ~7 ms).
+
+In [Live 3 mode](#live-3-mode) there is no separate STT stage and no end-of-speech silence wait: in testing on a BOX-3, the ack (or the first reply audio) started about 1.7–2 s after the end of the caller's turn. Agent time still dominates. See [Tuning the delays](#tuning-the-delays).
 
 ## Also in this repo
 
